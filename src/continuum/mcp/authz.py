@@ -425,6 +425,10 @@ def token_from(context: Any) -> str | None:
     return str(token) if token else None
 
 
+#: Alias matching the internal extractor naming in issue #2138.
+_extract_auth_token = token_from
+
+
 def _parse_aliases(value: str | Iterable[str] | None) -> dict[str, list[str]]:
     """Parse alias declarations into ``{canonical: [alias, ...]}``.
 
@@ -676,6 +680,10 @@ def _from_file(path: Path) -> tuple[list[str], Any, str] | None:
     elif declared is not None and not isinstance(declared, str):
         raise ValueError(f"MCP policy at {path}: 'aliases' must be a string or a list of strings")
     return list(names), declared, str(path)
+
+
+#: Alias matching the client policy loader naming in issue #2138.
+load_client_policy = _from_file
 
 
 def load_policy(
