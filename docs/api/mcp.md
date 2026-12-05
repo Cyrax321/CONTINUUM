@@ -176,8 +176,14 @@ tools are gated by the allowlist (see Security).
 | `continuum_validate` | read | Check state against the current environment. |
 | `continuum_resume` | read | Assess and describe how the run may resume. Omit `run_id` to target the most recently active (interrupted) run. Returns the run's `goal` so a resumed session knows what to continue. |
 | `continuum_list_actions` | read | List recorded side effects and their outcomes. |
+| `continuum_assess_recovery` | read | Return full `RecoveryDecision` JSON including plan and human steps. |
+| `continuum_recovery_advisory` | read | Return combined health advisories (prefix trust, liveness, fatigue, trajectory). |
+| `continuum_fork` | mutate | Create an approved divergent child run (`RUN_FORKED`). |
+| `continuum_restore` | mutate | Restore a run to an anchor checkpoint or recovery anchor (`RUN_RESTORED`). |
+| `continuum_rewind` | mutate | Rewind semantic state and workspace files to a checkpoint. |
+| `continuum_amend` | mutate | Apply a hash-chain-preserving event amendment to a run log. |
 
-Fourteen tools: three read-only, eleven mutating.
+20 tools: five read-only, 15 mutating.
 
 Read-only responses `continuum_resume` and `continuum_validate` include a
 `constraint_pins` block: per-pin status (`present`, `absent`, `unverifiable`), grace deadline, and flagged set derived from reconstruction accounting (hash-tagged markers in the recovery context, issue #419). The CLI renders flagged pins prominently with TTY-aware colour while piped output stays byte-identical modulo colour codes. No gating changes live here; strict escalation remains in the accounting layer.
@@ -243,10 +249,10 @@ above optional, so it is worth reaching for last.
 line (default `./continuum.db`).
 
 `CONTINUUM_MCP_SLIM`
-: Set to `1` to ship a read-only server. The tool table above lists fourteen
-  tools -- eleven mutating, three read-only -- and slim removes the eleven
-  mutating ones, leaving `continuum_resume`, `continuum_validate` and
-  `continuum_list_actions`. The variable is checked inside `build_server`, so
+: Set to `1` to ship a read-only server. The tool table above lists 20
+  tools -- 15 mutating, five read-only -- and slim keeps the core
+  read-only subset (`continuum_resume`, `continuum_validate` and
+  `continuum_list_actions`). The variable is checked inside `build_server`, so
   every caller path that constructs a server honours it, not just the CLI
   entry point. It is off by default and is not a security boundary on its own:
   it shrinks what a caller can ask for, but the allowlist above is still what

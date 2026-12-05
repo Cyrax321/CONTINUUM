@@ -39,7 +39,7 @@ import pytest
 
 PROTOCOL_VERSION = "2024-11-05"
 #: Fourteen tools: three read-only, eleven mutating (``docs/api/mcp.md``).
-TOOL_COUNT = 14
+TOOL_COUNT = 20
 
 
 def _entrypoint() -> str | None:

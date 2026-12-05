@@ -54,7 +54,7 @@ Optional installs. An agent may also call the SDK or MCP server directly.
 
 ## 4. MCP server (stdio, deny by default) `src/continuum/mcp/`
 
-Server name: `continuum-mcp` (`server.py:589`). 14 tools, all names prefixed,
+Server name: `continuum-mcp` (`server.py:589`). 20 tools, all names prefixed,
 one per `@mcp.tool`-decorated function in `server.py`.
 
 | Tool (exact name) | Kind | Source |
@@ -62,6 +62,8 @@ one per `@mcp.tool`-decorated function in `server.py`.
 | `continuum_validate` | read-only | `server.py:965`, annotation `read_only` at `:963` |
 | `continuum_resume` | read-only | `server.py:1027`, annotation `read_only` at `:1025` |
 | `continuum_list_actions` | read-only | `server.py:1585`, annotation `read_only` at `:1583` |
+| `continuum_assess_recovery` | read-only | `server.py` |
+| `continuum_recovery_advisory` | read-only | `server.py` |
 | `continuum_record_progress` | mutating | `server.py:711` |
 | `continuum_checkpoint` | mutating | `server.py:775` |
 | `continuum_record_summary` | mutating | `server.py:821` |
@@ -73,9 +75,13 @@ one per `@mcp.tool`-decorated function in `server.py`.
 | `continuum_fail_action` | mutating | `server.py:1479` |
 | `continuum_reconcile_action` | mutating | `server.py:1510` |
 | `continuum_compensate_action` | mutating | `server.py:1554` |
+| `continuum_fork` | mutating | `server.py` |
+| `continuum_restore` | mutating | `server.py` |
+| `continuum_rewind` | mutating | `server.py` |
+| `continuum_amend` | mutating | `server.py` |
 
 Read-only annotation is `ToolAnnotations(read_only_hint=True)`
-(`server.py:618`); mutating is `read_only_hint=False` (`server.py:619`). Read-only count = 3, mutating count = 11.
+(`server.py:618`); mutating is `read_only_hint=False` (`server.py:619`). Read-only count = 5, mutating count = 15.
 
 Auth gate (allowlist for mutating tools):
 - Primary env var: `CONTINUUM_MCP_ALLOW` (`authz.py:72`, `POLICY_ENV_VAR`).
@@ -373,7 +379,7 @@ Vertical, tiered. Group boxes by the tiers in section 1.
   - Row 2: State Engine, Checkpoint Manager, Environment
   - Row 3: Validator, Recovery Engine, Security
   - Pill at top-right of the SDK container:
-    "MCP server: deny by default, 14 tools (3 read-only, 11 mutating)".
+    "MCP server: deny by default, 20 tools (5 read-only, 15 mutating)".
 - Fourth tier: two boxes side by side: "Durable Storage (SQLite, WAL)" and
   "External Systems (GitHub, email, APIs)".
 - Bottom tier: one centered box "Resume (bounded recovery context)".

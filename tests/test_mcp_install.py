@@ -33,7 +33,7 @@ PROTOCOL_VERSION = "2024-11-05"
 #: gained ``continuum_compensate_action`` (#1260) after this test was written,
 #: so the count is rechecked against the live server by
 #: ``test_mcp_entrypoint.py``.
-TOOL_COUNT = 14
+TOOL_COUNT = 20
 
 
 def run(*argv: str) -> tuple[int, str, str]:

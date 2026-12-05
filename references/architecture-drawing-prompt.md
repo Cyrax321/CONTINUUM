@@ -84,7 +84,7 @@ Row 3:
 - Security (subtitle: canonical hashing, provenance)
 
 MCP pill (small rounded bar at the top-right inside the SDK container):
-- Text: "MCP server: deny by default, 14 tools (3 read-only, 11 mutating)"
+- Text: "MCP server: deny by default, 20 tools (5 read-only, 15 mutating)"
 
 ### Tier 4: two cards side by side
 Left card:

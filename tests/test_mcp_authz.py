@@ -84,9 +84,19 @@ MUTATING_CALLS: dict[str, dict[str, Any]] = {
         "plan_id": "plan-1",
         "units": [{"id": "u1", "title": "t", "status": "pending"}],
     },
+    "continuum_fork": {"run_id": "run_1", "reason": "branch"},
+    "continuum_restore": {"run_id": "run_1", "reason": "revert", "anchor": 0},
+    "continuum_rewind": {"run_id": "run_1", "to_checkpoint": "1", "dry_run": True},
+    "continuum_amend": {"run_id": "run_1", "operation": "remove", "target_event_id": "ev_1"},
 }
 MUTATING = list(MUTATING_CALLS)
-READ_ONLY = ["continuum_validate", "continuum_resume", "continuum_list_actions"]
+READ_ONLY = [
+    "continuum_validate",
+    "continuum_resume",
+    "continuum_list_actions",
+    "continuum_assess_recovery",
+    "continuum_recovery_advisory",
+]
 
 
 @pytest.fixture
