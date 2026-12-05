@@ -28,7 +28,7 @@ jobs:
         with:
           persist-credentials: false
       - id: scanner
-        uses: trustabl/trustabl-action@d97575c864814bf4965fa2c72c044224d372723a # v0.4.3
+        uses: trustabl/trustabl-action@f2ed254763ac193021f2817d3adced6c122ba789 # v0.5.1
         continue-on-error: true
         with:
           version: v0.1.6
