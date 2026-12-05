@@ -429,3 +429,110 @@ def test_memory_renderers_reject_a_colon_in_a_formatted_non_string() -> None:
 
     with pytest.raises(GatewayConfigError, match=r"must not contain ':'"):
         render_gateway_key("mem:{store_id}:{tenant}:{record_key}", payload)
+
+
+def test_forensic_lookup_and_join_degraded_arms(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """forensic_lookup and forensic_join_across_runs degrade gracefully on malformed entries."""
+    from types import SimpleNamespace
+
+    from continuum.actions.idempotency import stable_hash
+    from continuum.actions.ledger import ActionLedger, forensic_join_across_runs
+    from continuum.events import EventType
+    from continuum.models import Origin, Run
+    from continuum.storage.sqlite import SQLiteStorage
+
+    db_path = str(tmp_path / "forensic.db")
+    with SQLiteStorage(db_path) as store:
+        for rid in ("run_good", "run_fail"):
+            store.create_run(Run(run_id=rid, goal="forensic"))
+            store.append_event(rid, EventType.RUN_STARTED, {"goal": "forensic"})
+
+        # Valid action whose rendered_key doesn't contain "secret_needle" but arguments do
+        ledger = ActionLedger(store, "run_good")
+        ledger.claim("mem_write", {"note": "secret_needle_arg"}, key="mem:opaque:key1")
+
+        # 1. Unhashable PERCEPTION_OBSERVED payload + invalid Action payload in run_good
+        store.append_event(
+            "run_good",
+            EventType.PERCEPTION_OBSERVED,
+            {"observation": "unhashable"},
+            source=Origin.DETERMINISTIC,
+        )
+        store.append_event(
+            "run_good",
+            EventType.ACTION_RECORDED,
+            {"key": "bad_action_key", "action": {"not_a_valid": "action"}},
+            source=Origin.EXTERNAL_AGENT,
+        )
+
+        # Monkeypatch stable_hash to raise TypeError on the unhashable observation payload
+        orig_stable_hash = stable_hash
+
+        def _flaky_hash(obj: object) -> str:
+            if isinstance(obj, dict) and obj.get("observation") == "unhashable":
+                raise TypeError("unhashable observation")
+            return orig_stable_hash(obj)
+
+        monkeypatch.setattr("continuum.actions.ledger.stable_hash", _flaky_hash)
+
+        hits = ledger.forensic_lookup("secret_needle_arg")
+        assert len(hits) == 1
+        assert hits[0]["observation_event"] is None
+
+        # Cross-run join with one failing run
+        ledger_fail = ActionLedger(store, "run_fail")
+        ledger_fail.claim("mem_write", {"note": "other"}, key="mem:opaque:key2")
+
+        orig_read_all = store.read_all_events
+
+        def _read_all_flaky(run_id: str) -> list[object]:
+            if run_id == "run_fail":
+                raise RuntimeError("corrupt run")
+            return orig_read_all(run_id)
+
+        monkeypatch.setattr(store, "read_all_events", _read_all_flaky)
+        join_hits = forensic_join_across_runs(store, "secret_needle_arg")
+        assert len(join_hits) == 1
+        assert join_hits[0]["run_id"] == "run_good"
+
+        # When read_all_events raises on the observation-index pass, forensic_lookup still answers
+        calls = {"n": 0}
+
+        def _obs_pass_boom(run_id: str) -> list[object]:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("boom")
+            return orig_read_all(run_id)
+
+        monkeypatch.setattr(store, "read_all_events", _obs_pass_boom)
+        degraded_hits = ledger.forensic_lookup("secret_needle_arg")
+        assert len(degraded_hits) == 1
+        assert degraded_hits[0]["observation_event"] is None
+
+        # _authority_for_action shapes
+        assert (
+            ledger._authority_for_action(
+                SimpleNamespace(arguments={"approval_id": "  appr-42  "})  # type: ignore[arg-type]
+            )
+            == "appr-42"
+        )
+        assert (
+            ledger._authority_for_action(
+                SimpleNamespace(arguments={"token": 12345})  # type: ignore[arg-type]
+            )
+            is None
+        )
+        assert (
+            ledger._authority_for_action(
+                SimpleNamespace(arguments=["not", "a", "mapping"])  # type: ignore[arg-type]
+            )
+            is None
+        )
+        assert (
+            ledger._authority_for_action(
+                SimpleNamespace(arguments=None)  # type: ignore[arg-type]
+            )
+            is None
+        )
