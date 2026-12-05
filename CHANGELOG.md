@@ -6,10 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-Test counts: ~4400 collected on a minimal env.
+Test counts: ~5100 collected on a minimal env.
 
 ### Added
 
+- **Coverage for the lease coordinator's naive timestamps, URL resolution, and
+  SQLite close (#2137).**
+  `tests/test_lease.py` pins `_to_epoch`'s naive-datetime-as-UTC fallback (so naive
+  wall times are never reinterpreted as local time), `_resolve`'s `sqlite://` scheme
+  stripping and its empty/root-to-`:memory:` mapping, and
+  `SQLiteLeaseCoordinator.close()` releasing the SQLite handle so any later
+  `acquire`/`holder` call raises `sqlite3.ProgrammingError` while peers on the same
+  file keep working. Tests only, no runtime change.
 - **Unit coverage for models bounded-collection validators, risk-detail clamp, and caused_by known-id checks (#1980).**
   `tests/test_models.py` covers bounded-list validators (`ConsumedInputs`, `DecisionPayload`,
   `ActionRecordPayload`), `validate_caused_by` known-id checks, `_risk_detail` folding and

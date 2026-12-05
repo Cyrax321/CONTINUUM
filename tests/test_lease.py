@@ -10,13 +10,18 @@ contention for many runs.
 from __future__ import annotations
 
 import random
-from datetime import UTC, datetime, timedelta
+import sqlite3
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
+
+import pytest
 
 from continuum.concurrency.lease import (
     InMemoryLeaseCoordinator,
     LeaseCoordinator,
     SQLiteLeaseCoordinator,
+    _resolve,
+    _to_epoch,
 )
 
 
@@ -182,3 +187,74 @@ def test_sqlite_takes_over_expired_held_by_other(tmp_path: Path):
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
+
+
+def test_to_epoch_aware_datetime_matches_timestamp():
+    aware = datetime(2026, 1, 1, 12, 30, 45, tzinfo=UTC)
+    assert _to_epoch(aware) == aware.timestamp()
+
+
+def test_to_epoch_naive_datetime_is_treated_as_utc():
+    naive = datetime(2026, 1, 1, 12, 30, 45)
+    # The naive wall time is assumed to already be UTC, not local time, so the
+    # epoch matches the same wall time stamped with UTC.
+    assert _to_epoch(naive) == _to_epoch(naive.replace(tzinfo=UTC))
+    assert _to_epoch(naive) == 1767270645.0
+
+
+def test_to_epoch_offsets_collapse_to_the_same_instant():
+    # A naive midnight and a +05:00 05:00 describe the same instant once the
+    # naive value is pinned to UTC.
+    naive_midnight = datetime(2026, 1, 1, 0, 0, 0)
+    offset = datetime(2026, 1, 1, 5, 0, 0, tzinfo=timezone(timedelta(hours=5)))
+    assert _to_epoch(naive_midnight) == _to_epoch(offset) == 1767225600.0
+
+
+def test_resolve_strips_sqlite_scheme():
+    assert _resolve("sqlite:///tmp/test.db") == "/tmp/test.db"
+
+
+def test_resolve_accepts_paths():
+    db = Path("/tmp") / "test.db"
+    # Paths pass through as their platform-native string, scheme-free.
+    assert _resolve(db) == str(db)
+
+
+def test_resolve_empty_or_root_urls_mean_in_memory():
+    assert _resolve("sqlite://") == ":memory:"
+    assert _resolve("sqlite:///") == ":memory:"
+    assert _resolve("/") == ":memory:"
+    assert _resolve("") == ":memory:"
+
+
+def test_sqlite_close_releases_the_connection(tmp_path: Path):
+    coord = SQLiteLeaseCoordinator(url=str(tmp_path / "leases.db"))
+    assert coord.acquire("run_1", "worker_1") is True
+    coord.close()
+
+    # Every operation after close goes through the closed handle.
+    with pytest.raises(sqlite3.ProgrammingError):
+        coord.acquire("run_1", "worker_1")
+    with pytest.raises(sqlite3.ProgrammingError):
+        coord.holder("run_1")
+
+
+def test_sqlite_close_releases_in_memory_default():
+    coord = SQLiteLeaseCoordinator()  # the default in-memory sidecar
+    assert coord.acquire("run_1", "worker_1") is True
+    coord.close()
+    with pytest.raises(sqlite3.ProgrammingError):
+        coord.acquire("run_1", "worker_1")
+
+
+def test_sqlite_closed_coordinator_does_not_block_a_peer(tmp_path: Path):
+    db = tmp_path / "leases.db"
+    a = SQLiteLeaseCoordinator(url=str(db))
+    b = SQLiteLeaseCoordinator(url=str(db))
+    assert a.acquire("run_1", "agent_a") is True
+
+    a.close()
+    # Closing one coordinator leaves the file usable for everyone else.
+    assert b.holder("run_1") == "agent_a"
+    assert b.acquire("run_1", "agent_b") is False
+    b.close()
