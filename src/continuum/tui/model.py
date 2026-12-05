@@ -187,29 +187,9 @@ def overview_lines(storage: Storage, run_id: str) -> list[str]:
 
 def _human_steps(decision: Any, run_id: str) -> list[str]:
     """Executable next steps, mirroring the CLI's read-only probe of config."""
-    from continuum.gate import DEFAULT_GATE_CONFIG_PATH
-    from continuum.reconcilers import (
-        DEFAULT_RECONCILERS_PATH,
-        ReconcilerConfigError,
-        load_reconcilers,
-    )
-    from continuum.recovery.guidance import human_steps_for
+    from continuum.recovery.render import human_steps_for_decision
 
-    config_error: str | None = None
-    try:
-        probed: list[str] = list(load_reconcilers(Path(DEFAULT_RECONCILERS_PATH)))
-    except ReconcilerConfigError as exc:  # surfaced like other rows in this file, not dropped
-        probed = []
-        config_error = str(exc)
-    except Exception:
-        probed = []
-    steps = human_steps_for(
-        decision,
-        run_id=run_id,
-        probed_types=probed,
-        gate_configured=Path(DEFAULT_GATE_CONFIG_PATH).exists(),
-    )
-    return [f"error: {config_error}"] + steps if config_error else steps
+    return human_steps_for_decision(decision, run_id, strict_config=False)
 
 
 def recovery_lines(storage: Storage, run_id: str) -> list[str]:
@@ -218,40 +198,56 @@ def recovery_lines(storage: Storage, run_id: str) -> list[str]:
     Read-only. The family section repeats the CLI's presentation: a parent may
     not RESUME while any child is unsafe, and the most cautious signal wins.
     """
-    decision = RecoveryEngine(storage).assess(run_id)
-    lines = decision.render().split("\n")
-    steps = _human_steps(decision, run_id)
-    if steps:
-        lines += ["", "Next steps:"] + [f"  {i}. {step}" for i, step in enumerate(steps, 1)]
+    from continuum.recovery.render import (
+        render_attempt_lessons,
+        render_decision,
+        render_informed_retry,
+        render_liveness_advisory,
+        render_prefix_trust,
+    )
 
+    decision = RecoveryEngine(storage).assess(run_id)
+    steps = _human_steps(decision, run_id)
     child_statuses, family_blocked = roll_up_children(storage, run_id)
-    if family_blocked:
-        lines += [
-            "",
-            "FAMILY BLOCKED: children of this run are not resumable.",
-        ] + [
-            f"  !! child run {c.run_id} is {c.mode} (uncertain={c.uncertain_actions})"
-            for c in child_statuses
-            if not c.safe or c.mode != "resume"
-        ]
+    family_rationale = [
+        f"child run {c.run_id} is {c.mode} (uncertain={c.uncertain_actions})"
+        for c in child_statuses
+        if not c.safe or c.mode != "resume"
+    ]
+    lines = render_decision(
+        decision,
+        style="tui",
+        steps=steps,
+        family_blocked=family_blocked,
+        family_rationale=family_rationale,
+    ).split("\n")
+
+    retry_text = render_informed_retry(getattr(decision, "informed_retry", None), style="tui")
+    if retry_text:
+        lines += ["", *retry_text.split("\n")]
+
+    lessons_text = render_attempt_lessons(
+        getattr(decision.state, "attempt_lessons", None), style="tui"
+    )
+    if lessons_text:
+        lines += ["", *lessons_text.split("\n")]
 
     try:
-        from continuum.recovery.health import advisory_for_storage, advisory_text
+        from continuum.recovery.health import advisory_for_storage
 
-        lines += ["", advisory_text(advisory_for_storage(storage, run_id))]
+        liveness_text = render_liveness_advisory(
+            advisory_for_storage(storage, run_id), style="tui"
+        )
+        if liveness_text:
+            lines += ["", liveness_text]
     except Exception:
         pass
     try:
         from continuum.analysis.prefix_trust import trust_over_prefix
 
-        advisory = trust_over_prefix(decision.state)
-        breakdown = advisory.get("breakdown", {})
-        lines += [
-            f"Prefix trust: {advisory.get('trust_score', 1.0):.3f} "
-            f"(role={breakdown.get('role', 1.0):.3f} "
-            f"goal={breakdown.get('goal', 1.0):.3f} "
-            f"evidence={breakdown.get('evidence', 1.0):.3f})"
-        ]
+        trust_text = render_prefix_trust(trust_over_prefix(decision.state), style="tui")
+        if trust_text:
+            lines += [trust_text]
     except Exception:
         pass
     return lines

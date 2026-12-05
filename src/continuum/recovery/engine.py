@@ -193,53 +193,9 @@ class RecoveryDecision:
 
     def render(self) -> str:
         """Human-readable multi-line rendering of the decision and contract."""
-        lines = [
-            "CONTINUUM RECOVERY",
-            "",
-            f"Run: {self.run_id}",
-            f"Checkpoint: v{self.contract.checkpoint_version}",
-            "",
-            "State validation:",
-        ]
-        for entry in self.validation.report.statuses:
-            mark = "[ok]" if entry.status is StateStatus.VALID else "[!!]"
-            label = entry.component.value.replace("_", " ")
-            identifier = f" {entry.component_id}" if entry.component_id else ""
-            detail = f" - {entry.detail}" if entry.detail else ""
-            rule = f" [rule:{entry.rule}]" if entry.rule else ""
-            lines.append(f"  {mark} {label}{identifier}{detail}{rule}")
+        from continuum.recovery.render import render_decision
 
-        if self.uncertain_actions:
-            lines.append("")
-            lines.append("Action ledger:")
-            for action in self.uncertain_actions:
-                lines.append(
-                    f"  [!!] {action.action_type}: outcome unknown (id {action.action_id[:14]})"
-                )
-        elif self.restored.from_checkpoint:
-            lines.append("")
-            lines.append("Action ledger:  [ok] no uncertain side effects")
-
-        lines += ["", f"Recovery decision: {self.mode.value.upper()}"]
-        for reason in self.rationale:
-            lines.append(f"  because {reason}")
-        # The risk observations that produced this verdict, alongside the prose
-        # rationale, so a reader can cite the event that triggered it (issue
-        # #1424). Absent when the decision came from drift or the ledger alone.
-        if self.contract.triggering_risks:
-            lines.append("Triggering risks:")
-            lines += [f"  {risk_id}" for risk_id in self.contract.triggering_risks]
-
-        if self.plan:
-            lines += ["", "Repairs required:", self.plan.render()]
-
-        permitted = self.next_allowed_action or (
-            "continue"
-            if self.mode is RecoveryMode.RESUME
-            else "none (settle the repairs above first)"
-        )
-        lines += ["", f"Next permitted action: {permitted}"]
-        return "\n".join(lines)
+        return render_decision(self, style="cli")
 
 
 class RecoveryEngine:

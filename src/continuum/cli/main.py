@@ -257,9 +257,9 @@ def _liveness_advisory(
 def _liveness_text(advisory: dict[str, Any]) -> str:
     """Render advisory as human text, never affects exit code."""
     try:
-        from continuum.recovery.health import advisory_text
+        from continuum.recovery.render import render_liveness_advisory
 
-        return advisory_text(advisory)
+        return render_liveness_advisory(advisory, style="cli")
     except Exception:
         breached = advisory.get("breached")
         silence = advisory.get("silence_seconds")
@@ -1023,36 +1023,10 @@ def cmd_diff(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
 
 
 def _human_steps(decision: Any, run_id: str) -> list[str]:
-    """Executable next steps for this decision, derived from live config.
+    """Executable next steps for this decision, derived from live config."""
+    from continuum.recovery.render import human_steps_for_decision
 
-    Read-only: the reconciler registry and gate config are inspected, never
-    executed. Absent files simply mean fewer shortcuts to suggest. A
-    malformed registry is not: it is an operator mistake that should reach
-    `main`'s `ValueError` handler rather than degrade to an empty registry
-    with no signal something is wrong (issue #1062).
-    """
-    from continuum.gate import DEFAULT_GATE_CONFIG_PATH
-    from continuum.reconcilers import (
-        DEFAULT_RECONCILERS_PATH,
-        ReconcilerConfigError,
-        load_reconcilers,
-    )
-    from continuum.recovery.guidance import human_steps_for
-
-    try:
-        probes = load_reconcilers(Path(DEFAULT_RECONCILERS_PATH))
-        probed: list[str] = list(probes)
-    except ReconcilerConfigError:
-        raise
-    except Exception:
-        probed = []
-    gate_configured = Path(DEFAULT_GATE_CONFIG_PATH).exists()
-    return human_steps_for(
-        decision,
-        run_id=run_id,
-        probed_types=probed,
-        gate_configured=gate_configured,
-    )
+    return human_steps_for_decision(decision, run_id, strict_config=True)
 
 
 def _constraint_pins_block(decision: Any) -> dict[str, Any]:
@@ -1081,19 +1055,10 @@ def _constraint_pins_text(block: dict[str, Any]) -> str | None:
     Uses the [!!] marker so the TTY colouriser can highlight it, while
     piped output stays byte-identical modulo colour codes.
     """
-    flagged = block.get("flagged", [])
-    pins = block.get("pins", {})
-    if not flagged:
-        return None
-    lines = ["CONSTRAINT PINS: flagged pins require attention"]
-    for pin_id in sorted(flagged):
-        info = pins.get(pin_id, {}) if isinstance(pins, dict) else {}
-        status = info.get("status", "unknown")
-        prefix = info.get("sha256_prefix", "????????")
-        flag = info.get("flag")
-        suffix = f" -- {flag}" if flag else ""
-        lines.append(f"  [!!] {pin_id}:{prefix} {status}{suffix}")
-    return "\n".join(lines)
+    from continuum.recovery.render import render_constraint_pins
+
+    rendered = render_constraint_pins(block, style="cli")
+    return rendered or None
 
 
 def _precondition_refusal_text(rationale: dict[str, Any], run_id: str) -> str:

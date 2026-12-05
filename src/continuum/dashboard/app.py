@@ -78,6 +78,7 @@ def _advisory_trust_html(storage: Storage, run_id: str) -> str:
     """Small read-only advisory display for prefix trust (issue #401)."""
     try:
         from continuum.analysis.prefix_trust import trust_over_prefix
+        from continuum.recovery.render import render_prefix_trust
         from continuum.state.semantic import project
 
         # Use the latest version if present, else project the raw events
@@ -88,16 +89,7 @@ def _advisory_trust_html(storage: Storage, run_id: str) -> str:
             except Exception:
                 return ""
         advisory = trust_over_prefix(state)
-        breakdown = advisory.get("breakdown", {})
-        score = advisory.get("trust_score", 1.0)
-        return (
-            f'<div style="margin:8px 0;padding:8px;border:1px solid #ccc">'
-            f"<b>Advisory prefix trust:</b> {score:.3f} "
-            f"(role={breakdown.get('role', 1.0):.3f} "
-            f"goal={breakdown.get('goal', 1.0):.3f} "
-            f"evidence={breakdown.get('evidence', 1.0):.3f})"
-            f"</div>"
-        )
+        return render_prefix_trust(advisory, style="web")
     except Exception:
         return ""
 
@@ -105,16 +97,11 @@ def _advisory_trust_html(storage: Storage, run_id: str) -> str:
 def _liveness_html(storage: Storage, run_id: str) -> str:
     """Read-only liveness advisory (issue #302)."""
     try:
-        from continuum.recovery.health import advisory_for_storage, advisory_text
+        from continuum.recovery.health import advisory_for_storage
+        from continuum.recovery.render import render_liveness_advisory
 
         advisory = advisory_for_storage(storage, run_id)
-        rendered = advisory_text(advisory)
-        css = "#c00" if advisory.get("breached") else "#0a0"
-        return (
-            f'<div style="margin:8px 0;padding:8px;border:1px solid {css}">'
-            f"<b>Liveness:</b> {rendered}"
-            f"</div>"
-        )
+        return render_liveness_advisory(advisory, style="web")
     except Exception:
         return ""
 
@@ -123,6 +110,7 @@ def _pins_html(storage: Storage, run_id: str) -> str:
     """Read-only advisory display for constraint pins (issue #419)."""
     try:
         from continuum.checkpoint.context import build_recovery_context
+        from continuum.recovery.render import render_constraint_pins
         from continuum.state.semantic import constraint_pins_payload, project
 
         state = storage.latest_version(run_id)
@@ -135,27 +123,7 @@ def _pins_html(storage: Storage, run_id: str) -> str:
             return ""
         ctx = build_recovery_context(state).render()
         block = constraint_pins_payload(state, ctx)
-        pins = block.get("pins", {})
-        flagged = block.get("flagged", [])
-        if not pins:
-            return ""
-        rows = ""
-        for pin_id in sorted(pins.keys()):
-            info = pins[pin_id]
-            status = html.escape(str(info.get("status", "")))
-            prefix = html.escape(str(info.get("sha256_prefix", "")))
-            is_flagged = " flagged" if pin_id in flagged else ""
-            rows += (
-                f"<tr><td>{html.escape(pin_id)}</td>"
-                f"<td>{status}</td><td>{prefix}</td><td>{is_flagged}</td></tr>"
-            )
-        flagged_str = ", ".join(html.escape(p) for p in flagged) if flagged else "none"
-        return (
-            f'<div style="margin:8px 0;padding:8px;border:1px solid #c00">'
-            f"<b>Constraint pins:</b> flagged: {flagged_str}"
-            f'<table border="1" cellpadding="4"><tr><th>Pin</th><th>Status</th>'
-            f"<th>Prefix</th><th>Flag</th></tr>{rows}</table></div>"
-        )
+        return render_constraint_pins(block, style="web")
     except Exception:
         return ""
 
@@ -171,23 +139,30 @@ def render_run_detail_html(storage: Storage, run_id: str) -> str:
         run = storage.get_run(run_id)
     except Exception as exc:
         return f"""<!doctype html><html><body><h1>Run not found</h1><p>{html.escape(str(exc))}</p></body></html>"""
+    from continuum.recovery.render import (
+        human_steps_for_decision,
+        render_attempt_lessons,
+        render_contract,
+        render_decision,
+    )
+
     engine = RecoveryEngine(storage)
     decision = None
     try:
         decision = engine.assess(run_id)
-        contract_html = html.escape(decision.contract.model_dump_json(indent=2))
-        validation_rows = "".join(
-            f"<tr><td>{html.escape(e.component.value)}</td><td>{html.escape(e.status.value)}</td><td>{html.escape(e.detail or '')}</td></tr>"
-            for e in decision.validation.report.statuses
+        steps = human_steps_for_decision(decision, run_id, strict_config=False)
+        ledger_html = render_contract(decision.contract, style="web")
+        validation_html = render_decision(decision, style="web", steps=steps)
+        lessons_html = render_attempt_lessons(
+            getattr(decision.state, "attempt_lessons", None), style="web"
         )
-        ledger_html = f"<pre>{contract_html}</pre>"
-        validation_html = f'<table border="1" cellpadding="4"><tr><th>Component</th><th>Status</th><th>Detail</th></tr>{validation_rows}</table>'
         advisory_html = _advisory_trust_html(storage, run_id)
         liveness_html = _liveness_html(storage, run_id)
         pins_html = _pins_html(storage, run_id)
     except Exception as exc:
         ledger_html = f"<p>{html.escape(str(exc))}</p>"
         validation_html = ""
+        lessons_html = ""
         advisory_html = ""
         liveness_html = ""
         pins_html = ""
@@ -268,7 +243,8 @@ def render_run_detail_html(storage: Storage, run_id: str) -> str:
 {pins_html}
 {hitl_html}
 <h2>Contract</h2>{ledger_html}
-<h2>Validation</h2>{validation_html}
+{lessons_html}
+{validation_html}
 <h2>Recent events</h2>{events_html}
 <p><a href=\"/\">Back to dashboard</a></p></body></html>"""
 
