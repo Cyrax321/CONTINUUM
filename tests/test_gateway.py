@@ -3784,3 +3784,322 @@ def test_a_body_with_unique_keys_is_unaffected(db: str, gateway: str) -> None:
     claim(db, "invoice:seed")
     status, body = _post_raw(gateway, "/v1/invoices", '{"id": "seed"}')
     assert status != 400 or "duplicate key" not in body.get("error", "")
+
+
+def _make_fake_http_conn(
+    status: int = 200,
+    resp_body: bytes = b'{"ok": true}',
+    recorded: list[dict[str, Any]] | None = None,
+):
+    """Build a fake HTTPConnection class that records requests and returns a canned response."""
+
+    class _FakeResp:
+        def __init__(self) -> None:
+            import io
+
+            self.status = status
+            self._bio = io.BytesIO(resp_body)
+
+        def read(self, n: int = -1) -> bytes:
+            return self._bio.read(n)
+
+        def getheaders(self) -> list[tuple[str, str]]:
+            return [("Content-Type", "application/json")]
+
+        def getheader(self, name: str, default: str | None = None) -> str | None:
+            if name.lower() == "content-type":
+                return "application/json"
+            return default
+
+    class _FakeConn:
+        def __init__(self, _netloc: str, timeout: int = 30) -> None:
+            pass
+
+        def request(
+            self,
+            method: str,
+            path: str,
+            body: bytes | None = None,
+            headers: dict[str, str] | None = None,
+        ) -> None:
+            if recorded is not None:
+                recorded.append(
+                    {"method": method, "path": path, "body": body, "headers": dict(headers or {})}
+                )
+
+        def getresponse(self) -> _FakeResp:
+            return _FakeResp()
+
+        def close(self) -> None:
+            pass
+
+    return _FakeConn
+
+
+def test_gateway_run_id_none_resolves_active_run_and_refuses_when_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """GatewayServer(..., run_id=None) returns 403 without an active run and resolves one when present."""
+    empty_db = str(tmp_path / "empty.db")
+    SQLiteStorage(empty_db).close()
+    cfg = load_gateway_config(Path(config_file(tmp_path)))
+
+    server_empty = GatewayServer(lambda: SQLiteStorage(empty_db), None, cfg, port=0)
+    t1 = threading.Thread(target=server_empty.serve_forever, daemon=True)
+    t1.start()
+    try:
+        status, body = _post_to_gateway(
+            f"127.0.0.1:{server_empty.port}", "/v1/invoices", {"id": "I-1"}
+        )
+        assert status == 403
+        assert "no active CONTINUUM run" in body["error"]
+    finally:
+        server_empty.shutdown()
+
+    active_db = str(tmp_path / "active.db")
+    with SQLiteStorage(active_db) as store:
+        store.create_run(Run(run_id="run_dyn", goal="g"))
+        store.append_event("run_dyn", EventType.RUN_STARTED, {"goal": "g"})
+        ActionLedger(store, "run_dyn").claim("send_invoice", {}, key="invoice:I-2")
+
+    monkeypatch.setattr(http.client, "HTTPConnection", _make_fake_http_conn(200))
+    monkeypatch.setattr(http.client, "HTTPSConnection", _make_fake_http_conn(200))
+
+    server_active = GatewayServer(lambda: SQLiteStorage(active_db), None, cfg, port=0)
+    t2 = threading.Thread(target=server_active.serve_forever, daemon=True)
+    t2.start()
+    try:
+        status, body = _post_to_gateway(
+            f"127.0.0.1:{server_active.port}", "/v1/invoices", {"id": "I-2"}
+        )
+        assert status == 200
+        assert body == {"ok": True}
+    finally:
+        server_active.shutdown()
+
+
+def test_gateway_adds_default_content_type_when_missing(
+    db: str, gateway: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Forwarding a body without Content-Type adds Content-Type: application/json."""
+    claim(db, "invoice:I-ct")
+    recorded: list[dict[str, Any]] = []
+    monkeypatch.setattr(http.client, "HTTPConnection", _make_fake_http_conn(200, recorded=recorded))
+    monkeypatch.setattr(
+        http.client, "HTTPSConnection", _make_fake_http_conn(200, recorded=recorded)
+    )
+
+    conn = _REAL_HTTP_CONNECTION(gateway, timeout=10)
+    conn.request(
+        "POST", "/v1/invoices", body=b'{"id": "I-ct"}', headers={"Host": "api.example.com"}
+    )
+    resp = conn.getresponse()
+    resp.read()
+    conn.close()
+
+    assert resp.status == 200
+    assert len(recorded) == 1
+    assert recorded[0]["headers"].get("Content-Type") == "application/json"
+
+
+def test_upstream_4xx_fails_certain_while_5xx_fails_uncertain(
+    db: str, gateway: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """4xx upstream fails the claim certain; 5xx fails it uncertain (re-claimable)."""
+    from continuum.actions.ledger import fold_action_events
+
+    claim(db, "invoice:I-404")
+    monkeypatch.setattr(http.client, "HTTPConnection", _make_fake_http_conn(404, b'{"err":"nope"}'))
+    monkeypatch.setattr(
+        http.client, "HTTPSConnection", _make_fake_http_conn(404, b'{"err":"nope"}')
+    )
+    status_404, _ = _post_to_gateway(gateway, "/v1/invoices", {"id": "I-404"})
+    assert status_404 == 404
+
+    claim(db, "invoice:I-502")
+    monkeypatch.setattr(
+        http.client, "HTTPConnection", _make_fake_http_conn(502, b'{"err":"bad gw"}')
+    )
+    monkeypatch.setattr(
+        http.client, "HTTPSConnection", _make_fake_http_conn(502, b'{"err":"bad gw"}')
+    )
+    status_502, _ = _post_to_gateway(gateway, "/v1/invoices", {"id": "I-502"})
+    assert status_502 == 502
+
+    from continuum.actions.idempotency import idempotency_key
+
+    with SQLiteStorage(db) as store:
+        actions = fold_action_events(store.read_events("run_1"))
+        a404 = actions[idempotency_key("send_invoice", None, scope="run_1", key="invoice:I-404")]
+        a502 = actions[idempotency_key("send_invoice", None, scope="run_1", key="invoice:I-502")]
+        from continuum.models import UnknownSideEffect
+
+        assert a404.status is ActionStatus.FAILED
+        assert a502.status is ActionStatus.UNKNOWN
+        assert a502.side_effect_uncertain is True
+        # 4xx is certain, so it can be re-claimed; 5xx is uncertain, so re-claiming raises UnknownSideEffect.
+        reclaimed_404 = ActionLedger(store, "run_1").claim("send_invoice", {}, key="invoice:I-404")
+        assert reclaimed_404.fresh
+        with pytest.raises(UnknownSideEffect):
+            ActionLedger(store, "run_1").claim("send_invoice", {}, key="invoice:I-502")
+
+
+@pytest.mark.parametrize("method", ["PUT", "PATCH", "DELETE"])
+def test_put_patch_delete_routes_forward_and_settle(
+    db: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    """PUT, PATCH, and DELETE routes are routed, forwarded, and settled like POST."""
+    from continuum.actions.ledger import fold_action_events
+
+    routes = [
+        Route(
+            host="api.example.com",
+            methods=(method,),
+            prefix="/v1/items",
+            action_type="send_invoice",
+            key_template=f"item:{method}:{{id}}",
+            scheme="http",
+        )
+    ]
+    key = f"item:{method}:X-1"
+    claim(db, key)
+
+    recorded: list[dict[str, Any]] = []
+    monkeypatch.setattr(http.client, "HTTPConnection", _make_fake_http_conn(200, recorded=recorded))
+
+    server = GatewayServer(lambda: SQLiteStorage(db), "run_1", routes, port=0)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        conn = _REAL_HTTP_CONNECTION(f"127.0.0.1:{server.port}", timeout=10)
+        conn.request(
+            method,
+            "/v1/items",
+            body=json.dumps({"id": "X-1"}),
+            headers={"Host": "api.example.com", "Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        assert resp.status == 200
+    finally:
+        server.shutdown()
+
+    assert len(recorded) == 1
+    assert recorded[0]["method"] == method
+    with SQLiteStorage(db) as store:
+        actions = fold_action_events(store.read_events("run_1"))
+        assert len(actions) == 1
+        act = next(iter(actions.values()))
+        assert act.status is ActionStatus.COMPLETED
+
+
+def test_413_drain_loop_truncated_and_limit_exceeded(
+    gateway: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The 413 drain loop breaks on truncated streams and refuses bodies exceeding DRAIN_LIMIT_BYTES."""
+    host, port_s = gateway.split(":")
+    port = int(port_s)
+
+    from continuum import gateway as gw_mod
+
+    # 1. Truncated stream: Content-Length > MAX_BODY_BYTES, but client closes after sending 2 bytes.
+    too_big = gw_mod.MAX_BODY_BYTES + 100
+    with socket.create_connection((host, port), timeout=5) as sock:
+        req = (
+            b"POST /v1/invoices HTTP/1.1\r\n"
+            b"Host: api.example.com\r\n"
+            + f"Content-Length: {too_big}\r\n".encode()
+            + b"Connection: close\r\n\r\n"
+            b"{}"
+        )
+        sock.sendall(req)
+        sock.shutdown(socket.SHUT_WR)
+        raw_resp = recv_until_close(sock)
+    assert b"413" in raw_resp.splitlines()[0]
+
+    # 2. Exceeds DRAIN_LIMIT_BYTES: monkeypatch limit low and send more than limit.
+    monkeypatch.setattr("continuum.gateway.DRAIN_LIMIT_BYTES", 1024)
+    with socket.create_connection((host, port), timeout=5) as sock:
+        req = (
+            b"POST /v1/invoices HTTP/1.1\r\n"
+            b"Host: api.example.com\r\n"
+            + f"Content-Length: {too_big}\r\n".encode()
+            + b"Connection: close\r\n\r\n"
+        ) + (b"x" * 2048)
+        sock.sendall(req)
+        sock.shutdown(socket.SHUT_WR)
+        raw_resp = recv_until_close(sock)
+    assert b"413" in raw_resp.splitlines()[0]
+    assert b"too large to drain" in raw_resp
+
+
+def test_match_route_unknown_closed_and_foreign_lookup_exception() -> None:
+    """match_route handles UNKNOWN, closed statuses, and foreign_lookup exceptions."""
+    from types import SimpleNamespace
+
+    route = Route(
+        host="api.example.com",
+        methods=("POST",),
+        prefix="/v1/invoices",
+        action_type="send_invoice",
+        key_template="invoice:{id}",
+    )
+
+    from continuum.actions.idempotency import idempotency_key
+
+    # UNKNOWN status -> reconcile
+    u_key = idempotency_key("send_invoice", None, scope="run_1", key="invoice:U-1")
+    d_unknown = match_route(
+        [route],
+        host="api.example.com",
+        method="POST",
+        path="/v1/invoices",
+        body={"id": "U-1"},
+        actions_by_key={
+            u_key: SimpleNamespace(action_type="send_invoice", status=ActionStatus.UNKNOWN)
+        },
+        run_id="run_1",
+    )
+    assert not d_unknown.allow
+    assert "reconcile" in d_unknown.reason
+
+    # Closed status (e.g. FAILED) -> claim again
+    f_key = idempotency_key("send_invoice", None, scope="run_1", key="invoice:F-1")
+    d_closed = match_route(
+        [route],
+        host="api.example.com",
+        method="POST",
+        path="/v1/invoices",
+        body={"id": "F-1"},
+        actions_by_key={
+            f_key: SimpleNamespace(action_type="send_invoice", status=ActionStatus.FAILED)
+        },
+        run_id="run_1",
+    )
+    assert not d_closed.allow
+    assert "claim again" in d_closed.reason
+
+    # Foreign lookup raising Exception -> degrades to no-claim
+    def _boom(_key: str, *, exclude_run: str | None = None) -> Any:
+        raise RuntimeError("lookup failed")
+
+    mem_route = Route(
+        host="api.example.com",
+        methods=("POST",),
+        prefix="/v1/memory",
+        action_type="memory_write",
+        key_template="memory:shared:{id}",
+    )
+    d_foreign_err = match_route(
+        [mem_route],
+        host="api.example.com",
+        method="POST",
+        path="/v1/memory",
+        body={"id": "X-1"},
+        actions_by_key={},
+        run_id="run_1",
+        storage=SimpleNamespace(supports_action_index=True, foreign_action=_boom),
+    )
+    assert not d_foreign_err.allow
+    assert "no ledger claim" in d_foreign_err.reason
