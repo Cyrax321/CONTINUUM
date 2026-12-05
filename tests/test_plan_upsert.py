@@ -309,3 +309,181 @@ def test_record_plan_on_compacted_run(tmp_path: Path) -> None:
     assert result["plan_id"] == "plan_1"
     assert len(result["plan"]) == 2
     assert [p["id"] for p in result["plan"]] == ["u1", "u2"]
+
+
+def _seed_cli_db(tmp_path: Path, run_id: str = "run_1") -> str:
+    db = str(tmp_path / "cli_refusals.db")
+    storage = SQLiteStorage(db)
+    storage.create_run(Run(run_id=run_id, goal="g"))
+    storage.append_event(run_id, EventType.RUN_STARTED, {"goal": "g"})
+    storage.close()
+    return db
+
+
+def _run_cli(argv: list[str]) -> tuple[int, str, str]:
+    import io
+
+    from continuum.cli import main
+
+    out, err = io.StringIO(), io.StringIO()
+    code = main(argv, out=out, err=err)
+    return code, out.getvalue(), err.getvalue()
+
+
+def test_record_plan_argument_shape_refusals(tmp_path: Path) -> None:
+    from continuum.cli.exitcodes import ExitCode
+
+    db = _seed_cli_db(tmp_path)
+
+    # Empty / whitespace --plan-id
+    for bad_id in ("", "   "):
+        code, _, err = _run_cli(
+            ["--db", db, "record-plan", "run_1", "--plan-id", bad_id, "--units", "[]"]
+        )
+        assert code == ExitCode.ERROR
+        assert "error: --plan-id is required and must be non-empty" in err
+
+    # Missing both --file and --units
+    code, _, err = _run_cli(["--db", db, "record-plan", "run_1", "--plan-id", "p1"])
+    assert code == ExitCode.ERROR
+    assert "error: provide --file <path> or --units '<json>'" in err
+
+    # Invalid JSON in --units
+    code, _, err = _run_cli(
+        ["--db", db, "record-plan", "run_1", "--plan-id", "p1", "--units", "{not-json"]
+    )
+    assert code == ExitCode.ERROR
+    assert "error: --units is not valid JSON:" in err
+
+    # --units is valid JSON but not an array
+    code, _, err = _run_cli(
+        ["--db", db, "record-plan", "run_1", "--plan-id", "p1", "--units", '{"a": 1}']
+    )
+    assert code == ExitCode.ERROR
+    assert "error: units must be a JSON array" in err
+
+    # --file missing
+    code, _, err = _run_cli(
+        [
+            "--db",
+            db,
+            "record-plan",
+            "run_1",
+            "--plan-id",
+            "p1",
+            "--file",
+            str(tmp_path / "missing.json"),
+        ]
+    )
+    assert code == ExitCode.ERROR
+    assert "error: cannot read plan file:" in err
+
+    # --file with non-list / non-units-dict shape (e.g. {"foo": "bar"})
+    bad_shape_file = tmp_path / "bad_shape.json"
+    bad_shape_file.write_text(json.dumps({"foo": "bar"}), encoding="utf-8")
+    code, _, err = _run_cli(
+        ["--db", db, "record-plan", "run_1", "--plan-id", "p1", "--file", str(bad_shape_file)]
+    )
+    assert code == ExitCode.ERROR
+    assert "error: units must be a JSON array" in err
+
+    # --file with dict carrying "units" and "plan_id" succeeds
+    dict_file = tmp_path / "dict_plan.json"
+    dict_file.write_text(
+        json.dumps(
+            {
+                "plan_id": "p_from_file",
+                "units": [{"id": "u1", "title": "step 1", "status": "pending", "depends_on": []}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    code, out, err = _run_cli(
+        ["--db", db, "record-plan", "run_1", "--plan-id", "p1", "--file", str(dict_file)]
+    )
+    assert code == ExitCode.OK, err
+    assert "Plan 'p1' upserted 1 unit(s)" in out
+
+
+def test_record_plan_unit_validation_refusals(tmp_path: Path) -> None:
+    from continuum.cli.exitcodes import ExitCode
+
+    db = _seed_cli_db(tmp_path)
+
+    cases: list[tuple[list[object], str]] = [
+        (["not-an-object"], "error: each unit must be an object"),
+        ([{"id": "", "title": "t"}], "error: unit id must be non-empty"),
+        ([{"id": 123, "title": "t"}], "error: unit id must be non-empty"),
+        (
+            [{"id": "u1", "title": "a"}, {"id": "u1", "title": "b"}],
+            "error: duplicate unit id 'u1'",
+        ),
+        ([{"id": "u1", "title": 123}], "error: unit 'u1' title must be a string"),
+        (
+            [{"id": "u1", "title": "t", "status": "bogus"}],
+            "error: unit 'u1' status must be pending, working, done, or blocked",
+        ),
+        (
+            [{"id": "u1", "title": "t", "depends_on": "u0"}],
+            "error: unit 'u1' depends_on must be a list",
+        ),
+        (
+            [{"id": "u1", "title": "t", "depends_on": [""]}],
+            "error: unit 'u1' depends_on entries must be non-empty strings",
+        ),
+        (
+            [{"id": "u1", "title": "t", "depends_on": [42]}],
+            "error: unit 'u1' depends_on entries must be non-empty strings",
+        ),
+    ]
+
+    for units, expected_err in cases:
+        code, _, err = _run_cli(
+            ["--db", db, "record-plan", "run_1", "--plan-id", "p1", "--units", json.dumps(units)]
+        )
+        assert code == ExitCode.ERROR
+        assert expected_err in err
+
+
+def test_record_plan_run_and_projection_guards(tmp_path: Path, monkeypatch) -> None:
+    from continuum.cli.exitcodes import ExitCode
+
+    db = _seed_cli_db(tmp_path)
+    valid_units = json.dumps(
+        [{"id": "u1", "title": "step 1", "status": "pending", "depends_on": []}]
+    )
+
+    # Unknown run_id -> ExitCode.NOT_FOUND
+    code, _, err = _run_cli(
+        ["--db", db, "record-plan", "no_such_run", "--plan-id", "p1", "--units", valid_units]
+    )
+    assert code == ExitCode.NOT_FOUND
+    assert "error:" in err
+
+    # Unprojectable-plan guard: project() raises -> refused without appending PLAN_UPSERT
+    def _boom(*_args, **_kwargs):
+        raise ValueError("simulated projection failure")
+
+    monkeypatch.setattr("continuum.state.semantic.project", _boom)
+    code, _, err = _run_cli(
+        ["--db", db, "record-plan", "run_1", "--plan-id", "p1", "--units", valid_units]
+    )
+    assert code == ExitCode.ERROR
+    assert "error: plan would leave run unprojectable and was not recorded:" in err
+
+    storage = SQLiteStorage(db)
+    events = list(storage.read_events("run_1"))
+    storage.close()
+    assert not any(e.type == EventType.PLAN_UPSERT for e in events)
+    monkeypatch.undo()
+
+    # Archive fallback: read_all_events raises both pre-append and post-append
+    def _no_archive(self, _run_id: str):
+        raise RuntimeError("archive unavailable")
+
+    monkeypatch.setattr(SQLiteStorage, "read_all_events", _no_archive)
+    code, out, err = _run_cli(
+        ["--db", db, "record-plan", "run_1", "--plan-id", "p1", "--units", valid_units]
+    )
+    assert code == ExitCode.OK, err
+    assert "Plan 'p1' upserted 1 unit(s)" in out
