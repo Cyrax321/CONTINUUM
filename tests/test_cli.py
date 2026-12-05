@@ -1957,3 +1957,134 @@ def test_trailing_json_works_on_a_command_that_never_declared_it(db: str) -> Non
     assert trailing_code == ExitCode.OK, trailing_out
     assert global_code == ExitCode.OK, global_out
     assert json.loads(trailing_out) == json.loads(global_out)
+
+
+def test_resume_no_run_id_and_no_active_run(tmp_path: Path) -> None:
+    """``resume`` with no run id and no active run exits 2 with guidance on stderr (#2098)."""
+    empty_db = str(tmp_path / "empty.db")
+    with SQLiteStorage(empty_db):
+        pass
+
+    code, out, err = run("--db", empty_db, "resume")
+    assert code == 2
+    assert out == ""
+    assert "No active run to resume." in err
+    assert "continuum start <run_id>" in err
+
+
+@pytest.mark.parametrize(
+    "status",
+    ["completed", "aborted", "failed", "crashed"],
+)
+def test_resume_terminal_run_refusal(db: str, status: str) -> None:
+    """Terminal runs must exit UNSAFE (31) in both text and JSON modes (#2098)."""
+    with sqlite3.connect(db) as conn:
+        conn.execute("UPDATE runs SET status = ? WHERE run_id = ?", (status, "run_1"))
+        conn.commit()
+
+    code, out, err = run("--db", db, "resume", "run_1")
+    assert code == ExitCode.UNSAFE, err
+    assert f"Run run_1 is terminal ({status}); nothing to resume." in out
+
+    jcode, jout, jerr = run("--db", db, "--json", "resume", "run_1")
+    assert jcode == ExitCode.UNSAFE, jerr
+    payload = json.loads(jout)
+    assert payload["run_id"] == "run_1"
+    assert payload["status"] == status
+    assert payload["error"] == "terminal_run"
+    assert payload["safe"] is False
+
+
+def test_resume_attestation_gates(db: str, tmp_path: Path) -> None:
+    """Bad or missing attestations and identity flags without --attest fail closed (#2098)."""
+    missing = tmp_path / "missing.json"
+    code, out, _ = run("--db", db, "--json", "resume", "run_1", "--attest", str(missing))
+    assert code == ExitCode.UNSAFE
+    payload = json.loads(out)
+    assert payload["mode"] == "request_human"
+    assert payload["safe"] is False
+    assert "Attestation file not found" in payload["reason"]
+
+    garbage = tmp_path / "garbage.json"
+    garbage.write_text("{not valid json", encoding="utf-8")
+    code, out, _ = run("--db", db, "--json", "resume", "run_1", "--attest", str(garbage))
+    assert code == ExitCode.UNSAFE
+    payload = json.loads(out)
+    assert payload["mode"] == "request_human"
+    assert payload["safe"] is False
+    assert "Failed to parse attestation JSON" in payload["reason"]
+
+    invalid_attest = tmp_path / "invalid_attest.json"
+    invalid_attest.write_text(json.dumps({"not": "an attestation"}), encoding="utf-8")
+    code, out, _ = run("--db", db, "--json", "resume", "run_1", "--attest", str(invalid_attest))
+    assert code == ExitCode.UNSAFE
+    payload = json.loads(out)
+    assert payload["mode"] == "request_human"
+    assert payload["safe"] is False
+    assert "Attestation verification failed" in payload["reason"]
+
+    code, _, err = run(
+        "--db", db, "resume", "run_1", "--require-workload-identity", "spiffe://example.org/a"
+    )
+    assert code == ExitCode.ERROR
+    assert "require --attest" in err
+
+
+def test_resume_workload_provider_unavailable(db: str, tmp_path: Path) -> None:
+    """An unresolvable --workload-provider refuses with UNSAFE rather than crashing (#2098)."""
+    attest_file = tmp_path / "attest.json"
+    attest_file.write_text(json.dumps({"dummy": True}), encoding="utf-8")
+
+    code, out, _ = run(
+        "--db",
+        db,
+        "--json",
+        "resume",
+        "run_1",
+        "--workload-provider",
+        "nosuchprovider",
+        "--attest",
+        str(attest_file),
+    )
+    assert code == ExitCode.UNSAFE
+    payload = json.loads(out)
+    assert payload["mode"] == "request_human"
+    assert payload["safe"] is False
+    assert "Workload identity provider unavailable" in payload["reason"]
+
+
+def test_resume_pinning_value_error(db: str) -> None:
+    """Invalid --pinning payload returns ExitCode.ERROR with error message on stderr (#2098)."""
+    code, _, err = run("--db", db, "resume", "run_1", "--env", "dataset=v3", "--pinning", "123")
+    assert code == ExitCode.ERROR
+    assert "error: --pinning:" in err
+
+
+def test_resume_advisory_and_lesson_fallbacks(db: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Failures in prefix_trust advisory or record_attempt_lesson never break resume (#2098)."""
+    import continuum.analysis.prefix_trust as prefix_trust_mod
+    import continuum.recovery.summary as summary_mod
+
+    def _boom_trust(*_args: object, **_kwargs: object) -> object:
+        raise RuntimeError("trust boom")
+
+    def _boom_lesson(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("lesson boom")
+
+    monkeypatch.setattr(prefix_trust_mod, "trust_over_prefix", _boom_trust)
+    monkeypatch.setattr(summary_mod, "record_attempt_lesson", _boom_lesson)
+
+    code, out, err = run("--db", db, "--json", "resume", "run_1", "--env", "dataset=v3")
+    assert code == ExitCode.OK, err
+    payload = json.loads(out)
+    assert payload["advisory"] == {
+        "trust_score": 1.0,
+        "breakdown": {"role": 1.0, "goal": 1.0, "evidence": 1.0},
+    }
+
+    # Trigger a non-RESUME decision with a repair plan so --repair calls record_attempt_lesson.
+    code_repair, _, err_repair = run(
+        "--db", db, "--json", "resume", "run_1", "--repair", "--env", "dataset=v999"
+    )
+    assert code_repair != ExitCode.ERROR, err_repair
+    assert "Repair plan recorded" in err_repair
