@@ -891,3 +891,146 @@ def test_langgraph_protected_node_can_be_opted_into_similarity(db: str) -> None:
     assert out1 == {"status": "sent"}
     assert out2 == {"replayed": True, "status": "sent"}
     assert len(fired) == 1, "the re-rendered node must replay, not re-fire"
+
+
+def test_langgraph_protected_node_key_fields_isolate_identity(db: str) -> None:
+    # Only the specified key_fields participate in node identity, so changes to
+    # unrelated state fields still resolve to the same claim and replay.
+    fired: list[int] = []
+
+    def handle(state: dict[str, Any]) -> dict[str, object]:
+        fired.append(len(fired))
+        return {"answer": f"for:{state['input_query']}"}
+
+    node = langgraph_protected_node(
+        SQLiteStorage(db),
+        "run_1",
+        key_fields=["input_query"],
+    )(handle)
+
+    out1 = node({"input_query": "status?", "ephemeral": "first", "count": 1})
+    out2 = node({"input_query": "status?", "ephemeral": "second", "count": 2})
+    out3 = node({"input_query": "other?", "ephemeral": "second", "count": 2})
+
+    assert out1 == {"answer": "for:status?"}
+    assert out2 == {"replayed": True, "answer": "for:status?"}
+    assert out3 == {"answer": "for:other?"}
+    assert len(fired) == 2
+
+
+@pytest.mark.parametrize("scalar", ["done", 42])
+def test_langgraph_protected_node_wraps_non_dict_outputs(db: str, scalar: str | int) -> None:
+    # A non-dict return value wraps as {"output": value} on first run and as
+    # {"replayed_output": value} when answered from the memoised claim.
+    fired: list[int] = []
+
+    def handle(state: dict[str, Any]) -> str | int:
+        fired.append(len(fired))
+        return scalar
+
+    node = langgraph_protected_node(SQLiteStorage(db), "run_1")(handle)
+
+    first = node({"tag": repr(scalar)})
+    replay = node({"tag": repr(scalar)})
+
+    assert first == {"output": scalar}
+    assert replay == {"replayed_output": scalar}
+    assert len(fired) == 1
+
+
+def test_evaluate_blocks_similarity_match_to_in_flight_started_action(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Even if a semantic backend matches an in-flight STARTED claim rather than
+    # filtering it out, evaluate refuses with BLOCK_UNCERTAIN instead of
+    # returning ALLOW (which would fire the effect concurrently).
+    from continuum.actions.idempotency import idempotency_key
+    from continuum.replay_similarity import SimilarityConfig
+
+    seed_with_args(db, "send_invoice", "pay INV-001", ActionStatus.STARTED, _PARAPHRASED)
+    prior_key = str(idempotency_key("send_invoice", None, scope="run_1", key="pay INV-001"))
+
+    def match_started(**_: Any) -> tuple[str, dict[str, Any]]:
+        return "replay", {"__ledger_key__": prior_key, "status": "started"}
+
+    monkeypatch.setattr("continuum.replay_similarity.classify_call", match_started)
+    decision = similarity_verdict(
+        db,
+        "send_invoice",
+        "settle INV-001",
+        _PARAPHRASED,
+        similarity=SimilarityConfig(kind="fuzzy", replay_threshold=0.60),
+    )
+    assert decision.kind is GuardKind.BLOCK_UNCERTAIN
+    assert decision.matched_by_similarity is True
+    assert decision.key == prior_key
+    assert "resembles an in-flight claim" in decision.reason
+    assert "wait for it to settle or claim this call explicitly" in decision.reason
+
+
+def test_similar_action_rejects_invalid_key_missing_and_mismatched_action_type(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from continuum.actions.idempotency import idempotency_key
+    from continuum.replay_similarity import SimilarityConfig
+
+    seed_with_args(db, "charge_card", "pay INV-001", ActionStatus.COMPLETED, _PARAPHRASED)
+    other_type_key = str(idempotency_key("charge_card", None, scope="run_1", key="pay INV-001"))
+    fuzzy = SimilarityConfig(kind="fuzzy", replay_threshold=0.60)
+
+    def _stub(match: dict[str, Any]):
+        return lambda **_: ("replay", match)
+
+    for bad_match in (
+        {"__ledger_key__": 123},
+        {"__ledger_key__": "missing-ledger-key"},
+        {"__ledger_key__": other_type_key},
+    ):
+        monkeypatch.setattr("continuum.replay_similarity.classify_call", _stub(bad_match))
+        decision = similarity_verdict(
+            db,
+            "send_invoice",
+            "settle INV-001",
+            _PARAPHRASED,
+            similarity=fuzzy,
+        )
+        assert decision.kind is GuardKind.DENY_UNCLAIMED
+
+
+def test_complete_degrades_to_repr_envelope_when_journal_sanitization_raises(db: str) -> None:
+    # Ambiguous string-coerced dict keys make canonical_sanitize raise ValueError
+    # inside ledger.complete; _complete degrades only the journal to a repr
+    # envelope while returning the caller's original result on the live call.
+    from continuum.replayguard import RESULT_ENVELOPE_KEY
+
+    ambiguous: dict[Any, str] = {1: "int-key", "1": "str-key"}
+    fired: list[int] = []
+
+    def effect() -> dict[Any, str]:
+        fired.append(len(fired))
+        return ambiguous
+
+    kind1, result1 = protected_call(
+        SQLiteStorage(db),
+        "run_1",
+        action_type="charge_card",
+        key="card:ambiguous-keys",
+        fn=effect,
+    )
+    assert kind1 is GuardKind.ALLOW
+    assert result1 is ambiguous
+
+    recorded = last_action(db)
+    assert recorded.status is ActionStatus.COMPLETED
+    assert recorded.result == {RESULT_ENVELOPE_KEY: repr(ambiguous)}
+
+    kind2, result2 = protected_call(
+        SQLiteStorage(db),
+        "run_1",
+        action_type="charge_card",
+        key="card:ambiguous-keys",
+        fn=effect,
+    )
+    assert kind2 is GuardKind.SKIP_DUPLICATE
+    assert result2 == repr(ambiguous)
+    assert len(fired) == 1
