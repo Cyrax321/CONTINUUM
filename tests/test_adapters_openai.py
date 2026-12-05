@@ -49,6 +49,40 @@ class TestOpenAIImport:
 
         assert isinstance(oa.openai_agents_available, bool)
 
+    def test_reload_without_openai_agents_sets_flag_and_raises(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Masking ``agents`` during reload exercises the no-SDK fallback."""
+        import builtins
+        import importlib
+        import sys
+
+        import continuum.adapters.openai as oa
+
+        real_import = builtins.__import__
+
+        def fake_import(name: str, *args: Any, **kwargs: Any) -> Any:
+            if name == "agents" or name.startswith("agents."):
+                raise ImportError(f"No module named {name!r}")
+            return real_import(name, *args, **kwargs)
+
+        saved_modules = {
+            k: v for k, v in sys.modules.items() if k == "agents" or k.startswith("agents.")
+        }
+        try:
+            for k in list(saved_modules):
+                monkeypatch.delitem(sys.modules, k, raising=False)
+            monkeypatch.setattr(builtins, "__import__", fake_import)
+
+            reloaded = importlib.reload(oa)
+            assert reloaded.openai_agents_available is False
+            with pytest.raises(ImportError, match=r"pip install continuum-agent\[openai\]"):
+                reloaded._ensure_openai_agents()
+        finally:
+            monkeypatch.undo()
+            sys.modules.update(saved_modules)
+            importlib.reload(oa)
+
 
 class TestEnsureOpenAIAgents:
     def test_ensure_raises_when_not_installed(self) -> None:
@@ -740,3 +774,328 @@ def test_wrap_function_tool_invocation_binds_args_and_intercepts(
     assert all(isinstance(c, ToolContext) for c in seen_ctx)
     # Two identical calls must deduplicate to a single ledger entry.
     assert len(ledger.all()) == 1
+
+
+class TestRunHooksAndSemanticState:
+    """Cover ContinuumRunHooks callbacks, _build_semantic_state, and provision/checkpoint paths."""
+
+    def test_run_hooks_lifecycle_callbacks(self, store: SQLiteStorage) -> None:
+        from types import SimpleNamespace
+
+        from continuum.adapters.openai import (
+            ContinuumContext,
+            OpenAIAgentAdapter,
+            openai_agents_available,
+        )
+        from continuum.events import EventType
+
+        if not openai_agents_available:
+            pytest.skip("openai-agents not installed")
+
+        adapter = OpenAIAgentAdapter(store)
+        started_tools: list[tuple[Any, Any]] = []
+        ended_tools: list[tuple[Any, Any, Any]] = []
+
+        hooks = adapter.create_run_hooks(
+            checkpoint_on_agent_end=True,
+            checkpoint_on_tool_end=True,
+            on_tool_start_fn=lambda ctx, tool: started_tools.append((ctx, tool)),
+            on_tool_end_fn=lambda ctx, tool, res: ended_tools.append((ctx, tool, res)),
+        )
+
+        run_id = "run_hooks_1"
+        wrapper = SimpleNamespace(
+            context=ContinuumContext(
+                continuum_run_id=run_id,
+                goal="hook goal",
+                metadata={"completed_count": 2},
+            )
+        )
+        agent = SimpleNamespace(name="test-agent")
+        tool = SimpleNamespace(name="search")
+
+        asyncio.run(hooks.on_agent_start(wrapper, agent))
+        run = store.get_run(run_id)
+        assert run.goal == "test-agent"
+        events = store.read_events(run_id)
+        assert [e.type for e in events] == [EventType.RUN_STARTED]
+
+        asyncio.run(hooks.on_tool_start(wrapper, agent, tool))
+        assert started_tools == [(wrapper, tool)]
+
+        asyncio.run(hooks.on_tool_end(wrapper, agent, tool, "tool-result"))
+        assert ended_tools == [(wrapper, tool, "tool-result")]
+        events = store.read_events(run_id)
+        assert events[-1].type == EventType.STATE_CHECKPOINTED
+
+        asyncio.run(hooks.on_agent_end(wrapper, agent, "final-output"))
+        events = store.read_events(run_id)
+        checkpoint_events = [e for e in events if e.type == EventType.STATE_CHECKPOINTED]
+        assert len(checkpoint_events) == 2
+
+    def test_run_hooks_skip_agent_end_checkpoint_when_disabled(self, store: SQLiteStorage) -> None:
+        from types import SimpleNamespace
+
+        from continuum.adapters.openai import (
+            ContinuumContext,
+            OpenAIAgentAdapter,
+            openai_agents_available,
+        )
+        from continuum.events import EventType
+
+        if not openai_agents_available:
+            pytest.skip("openai-agents not installed")
+
+        adapter = OpenAIAgentAdapter(store)
+        hooks = adapter.create_run_hooks(checkpoint_on_agent_end=False)
+
+        run_id = "run_hooks_no_ckpt"
+        wrapper = SimpleNamespace(context=ContinuumContext(continuum_run_id=run_id, goal="g"))
+        agent = SimpleNamespace(name="agent")
+
+        asyncio.run(hooks.on_agent_start(wrapper, agent))
+        asyncio.run(hooks.on_agent_end(wrapper, agent, "done"))
+
+        events = store.read_events(run_id)
+        assert [e.type for e in events] == [EventType.RUN_STARTED]
+
+    def test_build_semantic_state_with_and_without_context(self, store: SQLiteStorage) -> None:
+        from types import SimpleNamespace
+
+        from continuum.adapters.openai import ContinuumContext, OpenAIAgentAdapter
+
+        adapter = OpenAIAgentAdapter(store)
+        agent = SimpleNamespace(name="fallback-agent-name")
+
+        ctx_wrapper = SimpleNamespace(
+            context=ContinuumContext(
+                continuum_run_id="run_sem_1",
+                goal="explicit context goal",
+                metadata={"completed_count": 3},
+            )
+        )
+        state_with_ctx = adapter._build_semantic_state("run_sem_1", ctx_wrapper, agent, None)
+        assert state_with_ctx.run_id == "run_sem_1"
+        assert state_with_ctx.goal.description == "explicit context goal"
+        assert state_with_ctx.progress.completed == 3
+
+        state_without_ctx = adapter._build_semantic_state("run_sem_2", None, agent, None)
+        assert state_without_ctx.run_id == "run_sem_2"
+        assert state_without_ctx.goal.description == "fallback-agent-name"
+        assert state_without_ctx.progress.completed == 0
+
+    def test_create_semantic_state_carries_run_id_onto_extra_state(
+        self, store: SQLiteStorage
+    ) -> None:
+        from continuum.adapters.openai import ContinuumContext, OpenAIAgentAdapter
+
+        adapter = OpenAIAgentAdapter(store)
+        ctx = ContinuumContext(continuum_run_id="run_extra_1", goal="g")
+        extra = SemanticState(
+            run_id="old_run_id",
+            goal=Goal(description="extra goal"),
+            progress=Progress(completed=5),
+        )
+
+        result = adapter.create_semantic_state(ctx, extra_state=extra)
+        assert result.run_id == "run_extra_1"
+        assert result.goal.description == "extra goal"
+        assert result.progress.completed == 5
+
+    def test_ensure_run_exists_fresh_live_fallback_and_non_run_started_error(
+        self, store: SQLiteStorage
+    ) -> None:
+        from types import SimpleNamespace
+
+        from continuum.adapters.openai import OpenAIAgentAdapter
+        from continuum.events import EventType
+        from continuum.models import Origin, Run, RunStatus
+
+        adapter = OpenAIAgentAdapter(store)
+        agent = SimpleNamespace(name="agent")
+
+        # 1. Fresh run: creates run and appends RUN_STARTED.
+        adapter._ensure_run_exists("run_fresh", agent)
+        events = store.read_events("run_fresh")
+        assert [e.type for e in events] == [EventType.RUN_STARTED]
+
+        # 2. Existing run with empty archive and live RUN_STARTED: succeeds without duplicate.
+        adapter._ensure_run_exists("run_fresh", agent)
+        events = store.read_events("run_fresh")
+        assert [e.type for e in events] == [EventType.RUN_STARTED]
+
+        # 3. Existing run whose first event is not RUN_STARTED: raises ValueError.
+        bad_run_id = "run_bad_first"
+        store.create_run(Run(run_id=bad_run_id, goal="bad", status=RunStatus.STARTED))
+        store.append_event(
+            bad_run_id,
+            EventType.STATE_CHECKPOINTED,
+            {"checkpoint_id": "ckpt_1"},
+            source=Origin.EXTERNAL_AGENT,
+        )
+        with pytest.raises(ValueError, match="does not begin with RUN_STARTED"):
+            adapter._ensure_run_exists(bad_run_id, agent)
+
+    def test_checkpoint_from_context_captures_state(self, store: SQLiteStorage) -> None:
+        from types import SimpleNamespace
+
+        from continuum.adapters.openai import ContinuumContext, OpenAIAgentAdapter
+
+        adapter = OpenAIAgentAdapter(store)
+        run_id = "run_ckpt_ctx"
+        adapter.start_run(goal="ckpt test", run_id=run_id)
+        wrapper = SimpleNamespace(
+            context=ContinuumContext(
+                continuum_run_id=run_id,
+                goal="ckpt goal",
+                metadata={"completed_count": 4},
+            )
+        )
+        agent = SimpleNamespace(name="agent")
+
+        ckpt = adapter._checkpoint_from_context(run_id, wrapper, agent, "out")
+        assert ckpt is not None
+        assert ckpt.state.goal.description == "ckpt goal"
+        assert ckpt.state.progress.completed == 4
+
+    def test_wrap_function_tool_rejects_non_ctx_first_param(self, store: SQLiteStorage) -> None:
+        from continuum.adapters.openai import OpenAIAgentAdapter, openai_agents_available
+
+        if not openai_agents_available:
+            pytest.skip("openai-agents not installed")
+
+        adapter = OpenAIAgentAdapter(store)
+
+        with pytest.raises(ValueError, match="must have 'ctx: ToolContext' as its first parameter"):
+
+            @adapter.wrap_function_tool("bad.tool")
+            def bad_tool(x: int) -> int:
+                return x
+
+
+class TestContinuumRunHooksLifecycle:
+    """Cover ContinuumRunHooks callbacks, _build_semantic_state, and no-SDK reload."""
+
+    def test_run_hooks_lifecycle_callbacks_and_tool_checkpoint(self, store: SQLiteStorage) -> None:
+        import asyncio
+        from types import SimpleNamespace
+
+        from continuum.adapters.openai import (
+            ContinuumContext,
+            OpenAIAgentAdapter,
+            openai_agents_available,
+        )
+        from continuum.events import EventType
+
+        if not openai_agents_available:
+            pytest.skip("openai-agents not installed")
+
+        tool_starts: list[tuple[Any, Any]] = []
+        tool_ends: list[tuple[Any, Any, Any]] = []
+        adapter = OpenAIAgentAdapter(store)
+        hooks = adapter.create_run_hooks(
+            checkpoint_on_agent_end=True,
+            checkpoint_on_tool_end=True,
+            on_tool_start_fn=lambda ctx, tool: tool_starts.append((ctx, tool)),
+            on_tool_end_fn=lambda ctx, tool, res: tool_ends.append((ctx, tool, res)),
+        )
+
+        run_id = "run_hooks_lifecycle"
+        wrapper = SimpleNamespace(
+            context=ContinuumContext(
+                continuum_run_id=run_id,
+                goal="hooks goal",
+                metadata={"completed_count": 2},
+            )
+        )
+        agent = SimpleNamespace(name="hooks-agent")
+        tool = SimpleNamespace(name="my_tool")
+
+        async def _drive() -> None:
+            await hooks.on_agent_start(wrapper, agent)
+            await hooks.on_tool_start(wrapper, agent, tool)
+            await hooks.on_tool_end(wrapper, agent, tool, "tool_out")
+            await hooks.on_agent_end(wrapper, agent, "final_out")
+
+        asyncio.run(_drive())
+
+        events = store.read_events(run_id)
+        types = [e.type for e in events]
+        assert types[0] is EventType.RUN_STARTED
+        assert types.count(EventType.STATE_CHECKPOINTED) == 2
+        assert tool_starts == [(wrapper, tool)]
+        assert tool_ends == [(wrapper, tool, "tool_out")]
+
+    def test_build_semantic_state_with_and_without_context(self, store: SQLiteStorage) -> None:
+        from types import SimpleNamespace
+
+        from continuum.adapters.openai import ContinuumContext, OpenAIAgentAdapter
+
+        adapter = OpenAIAgentAdapter(store)
+        agent = SimpleNamespace(name="fallback-agent")
+
+        state_no_ctx = adapter._build_semantic_state("run_no_ctx", None, agent, None)
+        assert state_no_ctx.goal.description == "fallback-agent"
+        assert state_no_ctx.progress.completed == 0
+
+        wrapper = SimpleNamespace(
+            context=ContinuumContext(
+                continuum_run_id="run_with_ctx",
+                goal="explicit goal",
+                metadata={"completed_count": 3},
+            )
+        )
+        state_ctx = adapter._build_semantic_state("run_with_ctx", wrapper, agent, None)
+        assert state_ctx.goal.description == "explicit goal"
+        assert state_ctx.progress.completed == 3
+
+    def test_create_semantic_state_carries_run_id_onto_extra_state(
+        self, store: SQLiteStorage
+    ) -> None:
+        from continuum.adapters.openai import ContinuumContext, OpenAIAgentAdapter
+        from continuum.models import Goal, Progress, SemanticState
+
+        adapter = OpenAIAgentAdapter(store)
+        ctx = ContinuumContext(continuum_run_id="run_extra_123", goal="ctx goal")
+        extra = SemanticState(
+            run_id="other_run",
+            goal=Goal(description="extra goal"),
+            progress=Progress(completed=5),
+        )
+        state = adapter.create_semantic_state(ctx, extra_state=extra)
+        assert state.run_id == "run_extra_123"
+        assert state.goal.description == "extra goal"
+        assert state.progress.completed == 5
+
+    def test_no_sdk_reload_sets_flag_false_and_raises_hint(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import builtins
+        import importlib
+        import sys
+
+        import continuum.adapters.openai as openai_mod
+
+        orig_import = builtins.__import__
+
+        def _block_agents(name: str, *args: Any, **kwargs: Any) -> Any:
+            if name == "agents" or name.startswith("agents."):
+                raise ImportError("blocked agents")
+            return orig_import(name, *args, **kwargs)
+
+        saved_agents = {
+            k: v for k, v in sys.modules.items() if k == "agents" or k.startswith("agents.")
+        }
+        for k in saved_agents:
+            monkeypatch.delitem(sys.modules, k, raising=False)
+        monkeypatch.setattr(builtins, "__import__", _block_agents)
+
+        try:
+            reloaded = importlib.reload(openai_mod)
+            assert reloaded.openai_agents_available is False
+            with pytest.raises(ImportError, match="pip install continuum-agent\\[openai\\]"):
+                reloaded._ensure_openai_agents()
+        finally:
+            monkeypatch.undo()
+            sys.modules.update(saved_agents)
+            importlib.reload(openai_mod)
