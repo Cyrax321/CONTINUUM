@@ -863,6 +863,156 @@ def test_registry_predicate_change_invalidates_prior_pin_confirmation(
     assert "predicate digest mismatch" in pin_entry.detail
 
 
+def test_registry_change_does_not_drop_goal_progress_confirmations(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Editing .continuum/constraints.json must not void goal/progress confirmations (#1967)."""
+    constraints_path = tmp_path / ".continuum" / "constraints.json"
+    constraints_path.parent.mkdir(parents=True, exist_ok=True)
+    spec_data = [
+        {
+            "id": "advisory_note",
+            "level": "soft",
+            "predicate": "soft advisory predicate v1",
+            "scope": ["*"],
+        }
+    ]
+    constraints_path.write_text(json.dumps({"constraints": spec_data}), encoding="utf-8")
+    monkeypatch.setattr("continuum.security.constraints.DEFAULT_CONSTRAINTS_PATH", constraints_path)
+
+    db = str(tmp_path / "goal_confirm.db")
+    storage = SQLiteStorage(db)
+    run_id = "run_goal_confirm"
+    storage.create_run(Run(run_id=run_id, goal="ship the feature"))
+    storage.append_event(
+        run_id,
+        EventType.RUN_STARTED,
+        {"goal": "ship the feature", "total": 1},
+        source=Origin.EXTERNAL_AGENT,
+    )
+
+    engine = RecoveryEngine(storage)
+    assert engine.assess(run_id).mode is RecoveryMode.REQUEST_HUMAN
+
+    from continuum.security.constraints import load_constraints_or_none
+
+    reg = load_constraints_or_none(asserted_by=Origin.DETERMINISTIC)
+    assert reg is not None
+    storage.append_event(
+        run_id,
+        EventType.REVIEW_CONFIRMED,
+        {
+            "components": ["goal", "progress"],
+            "registry_digest": reg.digest,
+            "predicate_digests": {s.id: s.digest for s in reg.hard()},
+        },
+        source=Origin.HUMAN,
+    )
+    assert engine.assess(run_id).mode is RecoveryMode.RESUME
+
+    # Rewording an unrelated soft constraint must leave goal/progress confirmed.
+    spec_data[0]["predicate"] = "soft advisory predicate v2 (reworded)"
+    constraints_path.write_text(json.dumps({"constraints": spec_data}), encoding="utf-8")
+
+    decision = engine.assess(run_id)
+    assert decision.mode is RecoveryMode.RESUME
+
+
+def test_mixed_case_constraint_id_predicate_change_invalidates_confirmation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Mixed-case constraint ids must not bypass digest invalidation via lowercasing."""
+    constraints_path = tmp_path / ".continuum" / "constraints.json"
+    constraints_path.parent.mkdir(parents=True, exist_ok=True)
+    spec_data = [
+        {
+            "id": "Signing-Key",
+            "level": "hard",
+            "predicate": "Require hardware key signing v1.",
+            "scope": ["*"],
+        },
+        {
+            "id": "Unchanged-Pin",
+            "level": "hard",
+            "predicate": "Keep audit log immutable.",
+            "scope": ["*"],
+        },
+    ]
+    constraints_path.write_text(json.dumps({"constraints": spec_data}), encoding="utf-8")
+    monkeypatch.setattr("continuum.security.constraints.DEFAULT_CONSTRAINTS_PATH", constraints_path)
+
+    db = str(tmp_path / "mixed_case_confirm.db")
+    storage = SQLiteStorage(db)
+    run_id = "run_mixed_case_confirm"
+    storage.create_run(Run(run_id=run_id, goal="deploy signed build"))
+    storage.append_event(
+        run_id,
+        EventType.RUN_STARTED,
+        {"goal": "deploy signed build"},
+        source=Origin.EXTERNAL_AGENT,
+    )
+    storage.append_event(
+        run_id,
+        EventType.CONSTRAINT_PINNED,
+        {
+            "constraint_id": "Signing-Key",
+            "sha256": predicate_digest("Require hardware key signing v1."),
+        },
+    )
+    storage.append_event(
+        run_id,
+        EventType.CONSTRAINT_PINNED,
+        {
+            "constraint_id": "Unchanged-Pin",
+            "sha256": predicate_digest("Keep audit log immutable."),
+        },
+    )
+
+    from continuum.security.constraints import load_constraints_or_none
+
+    reg = load_constraints_or_none(asserted_by=Origin.DETERMINISTIC)
+    assert reg is not None
+    storage.append_event(
+        run_id,
+        EventType.REVIEW_CONFIRMED,
+        {
+            "components": ["goal", "Signing-Key", "Unchanged-Pin"],
+            "registry_digest": reg.digest,
+            "predicate_digests": {s.id: s.digest for s in reg.hard()},
+        },
+        source=Origin.HUMAN,
+    )
+
+    engine = RecoveryEngine(storage)
+    assert engine.assess(run_id).mode is RecoveryMode.RESUME
+
+    # Editing Signing-Key's predicate must invalidate Signing-Key confirmation,
+    # while keeping goal and the unchanged mixed-case pin confirmed.
+    spec_data[0]["predicate"] = "Require hardware key signing v2."
+    constraints_path.write_text(json.dumps({"constraints": spec_data}), encoding="utf-8")
+
+    d2 = engine.assess(run_id)
+    assert d2.mode is RecoveryMode.REQUEST_HUMAN
+    pin_entry = next(
+        e
+        for e in d2.validation.report.statuses
+        if e.component is Component.PIN and e.component_id == "Signing-Key"
+    )
+    assert pin_entry.status is StateStatus.REQUIRES_REVIEW
+    assert "predicate digest mismatch" in pin_entry.detail
+    assert not any(
+        e.component is Component.PIN
+        and e.component_id == "Unchanged-Pin"
+        and e.status is StateStatus.REQUIRES_REVIEW
+        for e in d2.validation.report.statuses
+    )
+    assert all(
+        e.status is StateStatus.VALID
+        for e in d2.validation.report.statuses
+        if e.component is Component.GOAL
+    )
+
+
 def test_untrusted_verification_event_rejected(tmp_path: Path, monkeypatch) -> None:
     """An agent-originated CONSTRAINT_PINS_VERIFIED event with verified: true cannot clear review."""
     monkeypatch.setattr(

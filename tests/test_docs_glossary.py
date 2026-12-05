@@ -55,7 +55,7 @@ EXPECTED: dict[tuple[str, int], tuple[str, str]] = {
     ("src/continuum/recovery/ledger.py", 547): ("RecoveryLedger", "decl"),
     ("src/continuum/recovery/ledger.py", 554): ("LeaseCoordinator", "ref"),
     ("src/continuum/recovery/contract.py", 377): ("build_contract", "decl"),
-    ("src/continuum/recovery/engine.py", 511): ("check_admissibility", "ref"),
+    ("src/continuum/recovery/engine.py", 503): ("check_admissibility", "ref"),
     ("src/continuum/recovery/impact.py", 53): ("DependencyGraph", "decl"),
     ("src/continuum/recovery/planner.py", 148): ("RepairPlan", "decl"),
     ("src/continuum/reconcilers.py", 498): ("probe_authority_verdict", "decl"),
