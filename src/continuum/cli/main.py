@@ -964,11 +964,51 @@ def cmd_impact(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -
 
 
 def cmd_diff(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
-    """Show the semantic diff between two stored state versions of one run.
+    """Show the semantic diff between two state versions or checkpoints (issue #2169).
 
-    Read-only: both versions are read as stored, never re-projected, so the diff
-    reports what was actually persisted at each point.
+    Read-only: state versions are read as stored, and ``--checkpoint`` compares
+    two checkpoints (or one checkpoint against the live run state) along with a
+    read-only rewind impact assessment.
     """
+    checkpoints = getattr(args, "checkpoints", None)
+    if checkpoints:
+        from continuum.checkpoint.diff import compare_checkpoints, render_checkpoint_diff
+        from continuum.checkpoint.rewind import RewindError
+
+        if len(checkpoints) > 2:
+            raise ValueError("--checkpoint accepts at most two checkpoints (from [to])")
+        run_id = args.run_id
+        if not run_id:
+            try:
+                cp = storage.get_checkpoint(checkpoints[0])
+                run_id = cp.run_id
+            except CheckpointNotFound as exc:
+                active = storage.get_active_run()
+                if active is None:
+                    raise ValueError(
+                        "run_id is required when checkpoint is not a full checkpoint_id and no active run exists"
+                    ) from exc
+                run_id = active.run_id
+        from_cp = checkpoints[0]
+        to_cp = checkpoints[1] if len(checkpoints) == 2 else None
+        try:
+            cp_diff = compare_checkpoints(storage, run_id, from_cp, to_cp)
+        except RewindError as exc:
+            print(f"error: {exc}", file=err)
+            return ExitCode.NOT_FOUND
+        _emit(
+            cp_diff.to_dict(),
+            render_checkpoint_diff(cp_diff),
+            as_json=args.json,
+            stream=out,
+            palette=getattr(args, "_palette", None),
+        )
+        return ExitCode.OK
+
+    if not args.run_id:
+        raise ValueError("run_id is required when comparing state versions")
+    if args.from_version is None or args.to_version is None:
+        raise ValueError("specify from_version and to_version, or pass --checkpoint <id1> [<id2>]")
     before = storage.get_version(args.run_id, args.from_version)
     after = storage.get_version(args.run_id, args.to_version)
     diff = diff_states(before, after)
@@ -5929,9 +5969,30 @@ def build_parser() -> argparse.ArgumentParser:
     events.add_argument("--after", type=int, default=0, help="list events with sequence > N.")
     events.add_argument("--upto", type=int, default=None, help="list events with sequence <= N.")
 
-    diff = with_run(add("diff", cmd_diff, "Compare two state versions."))
-    diff.add_argument("from_version", type=int, help="state version to compare from.")
-    diff.add_argument("to_version", type=int, help="state version to compare to.")
+    diff = add("diff", cmd_diff, "Compare two state versions or checkpoints.")
+    diff.add_argument(
+        "run_id",
+        nargs="?",
+        default=None,
+        help="the run to operate on (optional with --checkpoint <full-id>).",
+    )
+    diff.add_argument(
+        "from_version", nargs="?", type=int, default=None, help="state version to compare from."
+    )
+    diff.add_argument(
+        "to_version", nargs="?", type=int, default=None, help="state version to compare to."
+    )
+    diff.add_argument(
+        "--checkpoint",
+        dest="checkpoints",
+        nargs="+",
+        metavar="CP",
+        default=None,
+        help=(
+            "compare checkpoint(s): pass <id1> <id2> to compare two checkpoints, "
+            "or <id1> alone to compare against the live run state."
+        ),
+    )
 
     validate = with_env(with_run(add("validate", cmd_validate, "Validate state. Read-only.")))
     validate.add_argument("--model", help="model that will run the resumed agent.")

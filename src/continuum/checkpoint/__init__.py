@@ -6,6 +6,13 @@ from continuum.checkpoint.context import (
     build_recovery_context,
     estimate_tokens,
 )
+from continuum.checkpoint.diff import (
+    CheckpointDiff,
+    CheckpointMetadataSnapshot,
+    RewindImpact,
+    compare_checkpoints,
+    render_checkpoint_diff,
+)
 from continuum.checkpoint.manager import (
     CheckpointError,
     CheckpointManager,
@@ -28,8 +35,10 @@ from continuum.checkpoint.policy import (
 
 __all__ = [
     "CheckpointDecision",
+    "CheckpointDiff",
     "CheckpointError",
     "CheckpointManager",
+    "CheckpointMetadataSnapshot",
     "CheckpointPolicy",
     "CheckpointTrigger",
     "ContextPressurePolicy",
@@ -41,9 +50,12 @@ __all__ = [
     "PolicyContext",
     "RecoveryContext",
     "RestoredRun",
+    "RewindImpact",
     "SemanticPolicy",
     "build_recovery_context",
     "clear_resume_pointer",
+    "compare_checkpoints",
     "default_policy",
     "estimate_tokens",
+    "render_checkpoint_diff",
 ]
