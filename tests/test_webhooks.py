@@ -143,6 +143,106 @@ def test_registry_refuses_what_it_cannot_honour(tmp_path: Path, payload: str) ->
     assert str(path.resolve()) in str(excinfo.value)
 
 
+@pytest.mark.parametrize(
+    ("payload", "expected_message"),
+    [
+        (
+            '{"endpoints": ["not_an_object"]}',
+            "each endpoint must be an object",
+        ),
+        (
+            '{"endpoints": [{"url": "https://ok", "secret": 12345}]}',
+            "'secret' must be a string",
+        ),
+        (
+            '{"endpoints": [{"url": "https://ok", "secret": true}]}',
+            "'secret' must be a string",
+        ),
+        (
+            '{"endpoints": [{"url": "https://ok", "retries": -1}]}',
+            "'retries' must be a non-negative int",
+        ),
+        (
+            '{"endpoints": [{"url": "https://ok", "retries": true}]}',
+            "'retries' must be a non-negative int",
+        ),
+        (
+            '{"endpoints": [{"url": "https://ok", "retries": "many"}]}',
+            "'retries' must be a non-negative int",
+        ),
+        (
+            '{"endpoints": [{"url": "https://ok", "timeout": 0}]}',
+            "'timeout' must be a positive number",
+        ),
+        (
+            '{"endpoints": [{"url": "https://ok", "timeout": -5.0}]}',
+            "'timeout' must be a positive number",
+        ),
+        (
+            '{"endpoints": [{"url": "https://ok", "timeout": false}]}',
+            "'timeout' must be a positive number",
+        ),
+        (
+            '{"endpoints": [{"url": "https://ok", "timeout": "fast"}]}',
+            "'timeout' must be a positive number",
+        ),
+        (
+            '{"endpoints": [{"url": "https://ok", "re_notify_seconds": -1}]}',
+            "'re_notify_seconds' must be a non-negative int",
+        ),
+        (
+            '{"endpoints": [{"url": "https://ok", "re_notify_seconds": true}]}',
+            "'re_notify_seconds' must be a non-negative int",
+        ),
+        (
+            '{"endpoints": [{"url": "ftp://nope"}]}',
+            "endpoint needs an http(s) 'url'",
+        ),
+        (
+            '{"endpoints": [{"url": 123}]}',
+            "endpoint needs an http(s) 'url'",
+        ),
+        (
+            '{"endpoints": [{"url": "https://ok", "events": []}]}',
+            "'events' must be a non-empty list",
+        ),
+        (
+            '{"endpoints": [{"url": "https://ok", "events": "not-a-list"}]}',
+            "'events' must be a non-empty list",
+        ),
+        (
+            '{"endpoints": [{"url": "https://ok", "events": ["request_hooman"]}]}',
+            "unknown event(s) ['request_hooman']",
+        ),
+        (
+            "not json",
+            "is not valid JSON",
+        ),
+        (
+            "[]",
+            "expected a JSON object",
+        ),
+        (
+            '{"dashboard_base_url": "not-a-url", "endpoints": []}',
+            "dashboard_base_url must be an http(s) URL",
+        ),
+        (
+            '{"endpoints": {}}',
+            "expected {'endpoints': [...]",
+        ),
+    ],
+)
+def test_registry_rejects_malformed_json(
+    tmp_path: Path, payload: str, expected_message: str
+) -> None:
+    path = tmp_path / "webhooks.json"
+    path.write_text(payload, encoding="utf-8")
+    with pytest.raises(WebhookConfigError) as excinfo:
+        load_webhook_registry(path)
+    assert str(path.resolve()) in str(excinfo.value)
+    assert expected_message in str(excinfo.value)
+
+
 # --- delivery, dedup, dead-letter ------------------------------------------- #
 
 
