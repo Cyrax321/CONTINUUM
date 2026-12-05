@@ -5186,10 +5186,59 @@ def cmd_contract(args: argparse.Namespace, storage: Storage, out: Any, err: Any)
 
 
 def cmd_replay(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> int:
-    """Re-derive state from events and confirm it matches the stored version."""
+    """Re-derive state from events or simulate a recovery repair plan (--plan/--from-resume)."""
+    run_id = getattr(args, "run_id", None) or getattr(args, "run_id_flag", None)
+    plan_arg = getattr(args, "plan", None)
+    from_resume = bool(getattr(args, "from_resume", False))
+
+    if plan_arg and from_resume:
+        print("error: pass either --plan or --from-resume, not both", file=err)
+        return ExitCode.ERROR
+
+    if not run_id:
+        if from_resume or plan_arg:
+            active = storage.get_active_run()
+            if active is not None:
+                run_id = active.run_id
+        if not run_id:
+            print("error: replay requires a run_id (positional or --run-id)", file=err)
+            return ExitCode.ERROR
+
     # Check existence first: otherwise a typo'd name reports "never recorded
     # RUN_STARTED", which diagnoses the wrong problem entirely.
-    storage.get_run(args.run_id)
+    storage.get_run(run_id)
+
+    if plan_arg or from_resume:
+        from continuum.recovery.simulate import load_repair_plan, simulate_recovery
+
+        if plan_arg:
+            try:
+                loaded_plan, overrides = load_repair_plan(Path(plan_arg))
+            except (FileNotFoundError, ValueError) as exc:
+                print(f"error: {exc}", file=err)
+                return ExitCode.ERROR
+        else:
+            loaded_plan, overrides = None, {}
+
+        outcome = simulate_recovery(
+            storage,
+            run_id,
+            plan=loaded_plan,
+            plan_overrides=overrides,
+            current_environment=_environment(args, run_id),
+            expected_model=getattr(args, "model", None),
+            strict_unknown=not getattr(args, "tolerate_unknown", False),
+        )
+        _emit(
+            outcome.to_dict(),
+            outcome.render(),
+            as_json=args.json,
+            stream=out,
+            palette=getattr(args, "_palette", None),
+        )
+        return ExitCode.OK if outcome.would_resume else exit_code_for(outcome.post_mode)
+
+    args.run_id = run_id
     # The window covers the run's full history, archived prefix included, so a
     # compacted run windows the same as one that was never compacted (issue
     # #1172). Compaction archives RUN_STARTED, and reading only the live tail
@@ -6720,8 +6769,36 @@ def build_parser() -> argparse.ArgumentParser:
     with_run(add("actions", cmd_actions, "List external side effects."))
     with_env(with_run(add("show-contract", cmd_contract, "Print the recovery contract.")))
 
-    replay = with_run(add("replay", cmd_replay, "Re-derive state from events."))
+    replay = with_env(
+        add(
+            "replay",
+            cmd_replay,
+            "Re-derive state from events, or simulate a recovery repair plan.",
+        )
+    )
+    replay.add_argument("run_id", nargs="?", default=None, help="target run identifier.")
+    replay.add_argument(
+        "--run-id",
+        dest="run_id_flag",
+        default=None,
+        help="target run identifier (alternative to positional run_id).",
+    )
     replay.add_argument("--upto", type=int, default=None, help="replay events with sequence <= N.")
+    replay.add_argument(
+        "--plan",
+        default=None,
+        help="simulate executing a repair plan JSON file in a read-only sandbox.",
+    )
+    replay.add_argument(
+        "--from-resume",
+        action="store_true",
+        help="simulate the repair plan produced by `resume` for this run.",
+    )
+    replay.add_argument(
+        "--tolerate-unknown",
+        action="store_true",
+        help="downgrade unknown side effects from human gate to WAIT during simulation.",
+    )
 
     with_run(
         add(
