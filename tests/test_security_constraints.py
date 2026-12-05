@@ -4,20 +4,28 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
-from continuum.models import Origin
+from continuum.events import EventType
+from continuum.models import ConstraintPinned, Origin, Run
 from continuum.security.constraints import (
+    _MAX_PREDICATE_CHARS,
+    _MAX_SCOPE_ENTRIES,
     DEFAULT_CONSTRAINTS_PATH,
     ConstraintLevel,
     ConstraintRegistry,
     ConstraintRegistryError,
     ConstraintSpec,
+    _from_mapping,
     constraints_digest,
     load_constraints,
     load_constraints_or_none,
+    reinject_constraint_pins,
 )
+from continuum.storage import SQLiteStorage
 
 #: Two hard constraints plus one soft, covering a scoped and a global entry.
 GOOD = {
@@ -57,14 +65,18 @@ def _spec(cid: str, **kw) -> ConstraintSpec:
 
 
 def test_load_valid_registry(tmp_path: Path) -> None:
-    reg = load_constraints(_write(tmp_path, GOOD), asserted_by=Origin.HUMAN)
+    path = _write(tmp_path, GOOD)
+    reg = load_constraints(path, asserted_by=Origin.HUMAN)
     assert isinstance(reg, ConstraintRegistry)
+    assert reg.source == str(path)
     assert len(reg) == 3
     assert set(reg.ids()) == {"no-direct-db-writes", "no-prod-deploy", "prefer-cache"}
     assert len(reg.hard()) == 2
     assert len(reg.soft()) == 1
     assert reg.get("prefer-cache") is not None
     assert reg.get("nope") is None
+    assert ConstraintRegistry([_spec("a")]).source == "memory"
+    assert ConstraintRegistry([_spec("a")], source="custom-label").source == "custom-label"
 
 
 def test_missing_file_fails_closed(tmp_path: Path) -> None:
@@ -146,11 +158,42 @@ def test_digest_is_stable_across_process_restarts() -> None:
         ({"constraints": [{"id": "x", "predicate": "p", "level": "maybe"}]}, "level must be"),
         ({"constraints": [{"id": "x", "predicate": "p", "scope": [123]}]}, "scope entry"),
         ({"constraints": [{"id": "x"}]}, "predicate"),
+        (["not-a-dict"], "must be a JSON object with a 'constraints' list"),
+        ("string-root", "must be a JSON object with a 'constraints' list"),
+        (123, "must be a JSON object with a 'constraints' list"),
+        ({"constraints": ["not-an-object"]}, "constraint #1 must be a JSON object, got str"),
+        ({"constraints": [123]}, "constraint #1 must be a JSON object, got int"),
+        (
+            {"constraints": [{"id": "x", "predicate": "p" * (_MAX_PREDICATE_CHARS + 1)}]},
+            f"exceeds {_MAX_PREDICATE_CHARS} characters",
+        ),
+        (
+            {"constraints": [{"id": "x", "predicate": "p", "scope": 123}]},
+            "scope must be a string or a list of strings",
+        ),
+        (
+            {"constraints": [{"id": "x", "predicate": "p", "scope": {"a": 1}}]},
+            "scope must be a string or a list of strings",
+        ),
+        (
+            {
+                "constraints": [
+                    {
+                        "id": "x",
+                        "predicate": "p",
+                        "scope": [f"tool.{i}" for i in range(_MAX_SCOPE_ENTRIES + 1)],
+                    }
+                ]
+            },
+            f"at most {_MAX_SCOPE_ENTRIES} entries",
+        ),
     ],
 )
 def test_malformed_registries_fail_closed(tmp_path: Path, data: object, fragment: str) -> None:
     with pytest.raises(ConstraintRegistryError, match=fragment):
         load_constraints(_write(tmp_path, data), asserted_by=Origin.HUMAN)
+    with pytest.raises(ConstraintRegistryError, match=fragment):
+        _from_mapping(data, source="inline")
 
 
 def test_corrupt_json_fails_closed(tmp_path: Path) -> None:
@@ -233,3 +276,86 @@ def test_predicate_is_never_evaluated_as_code() -> None:
     spec = _spec("x", predicate=evil)
     assert spec.predicate == evil
     assert constraints_digest([spec])  # digesting, not executing
+
+
+def test_explicit_none_and_duplicate_scope_and_cap_boundaries() -> None:
+    max_scope = [f"tool.{i}" for i in range(_MAX_SCOPE_ENTRIES)]
+    reg = _from_mapping(
+        {
+            "constraints": [
+                {"id": "null-scope", "predicate": "p", "scope": None},
+                {"id": "dup-scope", "predicate": "p" * _MAX_PREDICATE_CHARS, "scope": ["db", "db"]},
+                {"id": "max-scope", "predicate": "ok", "scope": max_scope},
+            ]
+        },
+        source="boundary-test",
+    )
+    assert reg.source == "boundary-test"
+    null_spec = reg.get("null-scope")
+    dup_spec = reg.get("dup-scope")
+    max_spec = reg.get("max-scope")
+    assert null_spec is not None and null_spec.scope == ()
+    assert dup_spec is not None and dup_spec.scope == ("db",)
+    assert max_spec is not None and len(max_spec.scope) == _MAX_SCOPE_ENTRIES
+
+
+def test_reinject_constraint_pins_skips_non_dict_live_payloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    constraints_file = _write(
+        tmp_path,
+        {"constraints": [{"id": "pin-1", "level": "hard", "predicate": "Must keep pin active."}]},
+    )
+    storage = SQLiteStorage(str(tmp_path / "non_dict.db"))
+    try:
+        run_id = "run_non_dict"
+        storage.create_run(Run(run_id=run_id, goal="skip non-dict payloads"))
+        storage.append_event(run_id, EventType.RUN_STARTED, {"goal": "skip"})
+
+        real_read_events = storage.read_events
+
+        def read_all_passthrough(rid: str) -> list[Any]:
+            return list(real_read_events(rid))
+
+        def read_with_non_dict(rid: str, **kwargs: Any) -> list[Any]:
+            events = list(real_read_events(rid, **kwargs))
+            events.append(SimpleNamespace(type=EventType.CONSTRAINT_PINNED, payload="not-a-dict"))
+            return events
+
+        monkeypatch.setattr(storage, "read_all_events", read_all_passthrough)
+        monkeypatch.setattr(storage, "read_events", read_with_non_dict)
+
+        appended = reinject_constraint_pins(storage, run_id, constraints_path=constraints_file)
+        types = [e.type for e in appended]
+        assert EventType.CONSTRAINT_PINNED in types
+        assert EventType.CONSTRAINT_PINS_VERIFIED in types
+    finally:
+        storage.close()
+
+
+def test_reinject_constraint_pins_unverified_path_is_idempotent(tmp_path: Path) -> None:
+    storage = SQLiteStorage(str(tmp_path / "unverified_idem.db"))
+    try:
+        run_id = "run_unverified_idem"
+        storage.create_run(Run(run_id=run_id, goal="idempotent unverified"))
+        storage.append_event(run_id, EventType.RUN_STARTED, {"goal": "idempotent"})
+        storage.append_event(
+            run_id,
+            EventType.CONSTRAINT_PINNED,
+            ConstraintPinned(constraint_id="pin-a", sha256="a" * 64).model_dump(),
+            source=Origin.HUMAN,
+        )
+
+        missing_path = tmp_path / "absent_constraints.json"
+        first = reinject_constraint_pins(storage, run_id, constraints_path=missing_path)
+        assert len(first) == 1
+        assert first[0].type is EventType.CONSTRAINT_PINS_VERIFIED
+        assert first[0].payload["verified"] is False
+        assert first[0].payload["count"] == 1
+        count_after_first = len(storage.read_events(run_id))
+
+        second = reinject_constraint_pins(storage, run_id, constraints_path=missing_path)
+        assert second == []
+        assert len(storage.read_events(run_id)) == count_after_first
+    finally:
+        storage.close()
