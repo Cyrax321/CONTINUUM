@@ -1729,3 +1729,52 @@ def test_folded_action_cache_invalidates_on_non_contiguous_record(
     assert writer1._folded_cache is None
     # Subsequent read re-folds all records cleanly
     assert writer1.get("k_intervene") is not None
+
+
+def test_fold_action_events_never_demotes_completed_action() -> None:
+    """A trailing STARTED or UNKNOWN snapshot must not demote COMPLETED (#1972)."""
+    from types import SimpleNamespace
+
+    from continuum.actions.ledger import fold_action_events
+
+    completed = Action(
+        run_id="run_1",
+        action_id="a_1",
+        action_type="payment.charge",
+        arguments={"amount": 500},
+        status=ActionStatus.COMPLETED,
+        external_id="tx-1",
+    )
+    trailing_unknown = completed.model_copy(
+        update={"status": ActionStatus.UNKNOWN, "side_effect_uncertain": True}
+    )
+    trailing_started = completed.model_copy(update={"status": ActionStatus.STARTED})
+    compensated = completed.model_copy(update={"status": ActionStatus.COMPENSATED})
+
+    events = [
+        SimpleNamespace(
+            type=EventType.ACTION_RECORDED,
+            payload={"key": "inv-1", "action": completed.model_dump(mode="json")},
+        ),
+        SimpleNamespace(
+            type=EventType.ACTION_RECORDED,
+            payload={"key": "inv-1", "action": trailing_unknown.model_dump(mode="json")},
+        ),
+        SimpleNamespace(
+            type=EventType.ACTION_RECORDED,
+            payload={"key": "inv-1", "action": trailing_started},
+        ),
+    ]
+    folded = fold_action_events(events)
+    assert folded["inv-1"].status is ActionStatus.COMPLETED
+    assert folded["inv-1"].external_id == "tx-1"
+
+    # COMPLETED -> COMPENSATED remains allowed.
+    events.append(
+        SimpleNamespace(
+            type=EventType.ACTION_COMPENSATED,
+            payload={"key": "inv-1", "action": compensated.model_dump(mode="json")},
+        )
+    )
+    folded_compensated = fold_action_events(events)
+    assert folded_compensated["inv-1"].status is ActionStatus.COMPENSATED
