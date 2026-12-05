@@ -18,6 +18,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 from continuum.models import RecoveryContract, RecoverySafety
 from continuum.recovery.contract import seal_contract
@@ -32,7 +34,10 @@ from continuum.security.lineage import (
     TokenParseError,
     TokenVerdict,
     UnsealedContractError,
+    _issuer_public_key,
+    _parse_instant,
     _sign,
+    _signature_is_valid,
     issue_token,
     key_id,
     parse_token,
@@ -63,6 +68,25 @@ SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
 
 def _keypair() -> tuple[str, str]:
     return generate_keypair()
+
+
+def _rsa_pems() -> tuple[str, str]:
+    """A key type the token format does not use, to exercise the fail-closed arms."""
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    priv_pem = priv.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode("ascii")
+    pub_pem = (
+        priv.public_key()
+        .public_bytes(
+            serialization.Encoding.PEM,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        .decode("ascii")
+    )
+    return priv_pem, pub_pem
 
 
 def _contract(
@@ -561,3 +585,65 @@ def test_parse_rejects_non_object_json() -> None:
         parse_token("[1, 2, 3]")
     with pytest.raises(TokenParseError):
         parse_token("null")
+
+
+# --- internal validation guards (#2135) ------------------------------------- #
+
+
+def test_parse_instant_reads_a_naive_timestamp_as_utc() -> None:
+    """The attestation module writes naive ISO strings; parsing must interoperate."""
+    parsed = _parse_instant("2026-08-24T12:00:00")
+    assert parsed.tzinfo is UTC
+    assert parsed == datetime(2026, 8, 24, 12, 0, tzinfo=UTC)
+    # A timestamp carrying an explicit non-UTC offset normalizes to UTC too.
+    assert _parse_instant("2026-08-24T14:00:00+02:00") == parsed
+
+
+def test_non_ed25519_issuer_key_is_rejected() -> None:
+    """An RSA issuer key cannot produce an Ed25519 signature; refuse it, don't guess."""
+    rsa_pem, _rsa_pub_pem = _rsa_pems()
+    with pytest.raises(ValueError, match="lineage token issuer key is not an Ed25519 key"):
+        _issuer_public_key(rsa_pem)
+    with pytest.raises(ValueError, match="lineage token issuer key is not an Ed25519 key"):
+        _sign(rsa_pem, {"purpose": "delegated code review"})
+
+
+def test_signature_check_rejects_a_non_ed25519_public_key() -> None:
+    priv, _pub_pem = _keypair()
+    _rsa_priv_pem, rsa_pub_pem = _rsa_pems()
+    # The envelope is structurally valid; only the embedded key type is wrong,
+    # and the check must fail closed rather than raise.
+    swapped = _issue(priv).to_dict() | {"public_key": rsa_pub_pem}
+    assert _signature_is_valid(parse_token(swapped)) is False
+    # The guard means something only against a token that does verify.
+    assert _signature_is_valid(_issue(priv)) is True
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["run_id", "chain_hash", "contract_integrity_hash", "purpose", "public_key"],
+)
+def test_parse_rejects_non_string_fields(field: str) -> None:
+    priv, _pub_pem = _keypair()
+    doc = _issue(priv).to_dict() | {field: 123}
+    with pytest.raises(TokenParseError, match=f"field {field!r} must be a string"):
+        parse_token(doc)
+
+
+@pytest.mark.parametrize("field", ["checkpoint_version", "trusted_through_seq"])
+@pytest.mark.parametrize("value", [True, "three", 1.5])
+def test_parse_rejects_non_integer_fields(field: str, value: object) -> None:
+    """A boolean version is a bug, not a quirky encoding (see ``parse_token``)."""
+    priv, _pub_pem = _keypair()
+    doc = _issue(priv).to_dict() | {field: value}
+    with pytest.raises(TokenParseError, match=f"field {field!r} must be an integer"):
+        parse_token(doc)
+
+
+@pytest.mark.parametrize("field", ["issuer", "audience"])
+def test_parse_rejects_non_string_optional_fields(field: str) -> None:
+    """Optional fields are optional, but present-and-wrong is still an error."""
+    priv, _pub_pem = _keypair()
+    doc = _issue(priv).to_dict() | {field: 42}
+    with pytest.raises(TokenParseError, match=f"field {field!r} must be a string when present"):
+        parse_token(doc)
