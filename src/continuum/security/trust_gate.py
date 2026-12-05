@@ -19,13 +19,26 @@ This is additive: it is a second trigger alongside the existing
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
+from typing import Any
+
+from continuum.adapters.verification import (
+    ConsensusResult,
+    SecondModelConfig,
+    build_consensus_prompt,
+    call_second_model,
+    parse_second_model_config,
+)
 from continuum.events import Event, EventType
 from continuum.models import Origin
 from continuum.security.hashing import make_id
 from continuum.security.provenance import ObservationProvenance, PlanBranch
 
 __all__ = [
+    "ConsensusResult",
     "ReviewGate",
+    "SecondModelConfig",
+    "verify_action",
     "verify_observation",
     "resolve_branch",
     "record_observation",
@@ -43,14 +56,55 @@ def _default_dom_consistency(claim: str, dom_snapshot: str) -> bool:
     return claim.strip() != "" and claim.strip() in dom_snapshot
 
 
-def _default_consensus(claim: str, screenshot_hash: str) -> bool:
-    """Second-model consensus as a stub.
+def _second_model_consensus(
+    *,
+    action: str,
+    context: Mapping[str, Any] | str,
+    primary_reasoning: str = "",
+    claim: str = "",
+    screenshot_hash: str = "",
+    config: SecondModelConfig | Mapping[str, Any] | None = None,
+    verifier: Callable[[str], Any] | None = None,
+) -> ConsensusResult:
+    """Evaluate an action or claim through an independent second model."""
+    if config is None and verifier is None:
+        return ConsensusResult(
+            agreed=False,
+            reason="second-model consensus is not configured (fail_closed)",
+            confidence=0.0,
+            status="error",
+            fallback_applied="fail_closed",
+        )
+    if config is None:
+        resolved = SecondModelConfig(provider="callable", model="custom", verifier=verifier)
+    else:
+        resolved = parse_second_model_config(config)
+    prompt = build_consensus_prompt(
+        action=action,
+        context=context,
+        primary_reasoning=primary_reasoning,
+        claim=claim,
+        screenshot_hash=screenshot_hash,
+    )
+    return call_second_model(prompt, resolved, verifier=verifier)
 
-    Without a model runtime we assume an independent re-ask would agree. Inject
-    a real second-model call (or a deterministic stand-in for tests) to make
-    this meaningful; the toy task does exactly that.
-    """
-    return True
+
+def verify_action(
+    action: str,
+    context: Mapping[str, Any] | str = "",
+    *,
+    primary_reasoning: str = "",
+    config: SecondModelConfig | Mapping[str, Any] | None = None,
+    verifier: Callable[[str], Any] | None = None,
+) -> ConsensusResult:
+    """Verify a proposed side-effect action via second-model consensus."""
+    return _second_model_consensus(
+        action=action,
+        context=context,
+        primary_reasoning=primary_reasoning,
+        config=config,
+        verifier=verifier,
+    )
 
 
 class ReviewGate:
@@ -84,37 +138,62 @@ def verify_observation(
     q_vlm_model: str = "unknown",
     dom_check: object | None = None,
     consensus_check: object | None = None,
+    second_model: SecondModelConfig | Mapping[str, Any] | None = None,
+    model_verifier: Callable[[str], Any] | None = None,
+    primary_reasoning: str = "",
 ) -> ObservationProvenance:
     """Score a perception claim's trust from independent checks.
 
     The trust tier follows the spec: both checks pass -> ``verified``; a single
-    partial signal -> ``unverified``; two signals that disagree or both fail ->
-    ``contested``. Checks are injectable so tests and real verifiers (DOM
-    consistency, an independent second model) can be plugged in.
+    or absent signal -> ``unverified``; two signals that disagree or both fail
+    -> ``contested``. Checks are injectable via ``dom_check`` /
+    ``consensus_check``, or run through a configured ``second_model`` /
+    ``model_verifier``.
     """
     dom_fn = dom_check if callable(dom_check) else _default_dom_consistency
-    consensus_fn = consensus_check if callable(consensus_check) else _default_consensus
 
     checks: list[bool] = []
+    ran_dom = False
+    ran_consensus = False
+
     if dom_snapshot is not None:
         checks.append(bool(dom_fn(claim, dom_snapshot)))
-    checks.append(bool(consensus_fn(claim, screenshot_hash)))
+        ran_dom = True
+
+    if callable(consensus_check):
+        checks.append(bool(consensus_check(claim, screenshot_hash)))
+        ran_consensus = True
+    elif second_model is not None or model_verifier is not None:
+        consensus = _second_model_consensus(
+            action="verify_observation",
+            context={"claim": claim, "dom_snapshot": dom_snapshot or ""},
+            primary_reasoning=primary_reasoning,
+            claim=claim,
+            screenshot_hash=screenshot_hash,
+            config=second_model,
+            verifier=model_verifier,
+        )
+        checks.append(consensus.agreed)
+        ran_consensus = True
 
     # A single signal can never fully verify: only when two independent checks
     # both pass do we trust the claim. Two signals that disagree (or both fail)
     # are contested, the strongest manipulation signal.
-    if len(checks) == 1:
+    if len(checks) <= 1:
         trust = "unverified"
     elif all(checks):
         trust = "verified"
     else:
         trust = "contested"
 
-    verifier = "dom+consensus" if dom_snapshot is not None else "consensus_only"
-    if trust == "verified" and dom_snapshot is not None:
-        verifier = "dom+consensus"
-    elif trust != "verified" and dom_snapshot is None:
+    if ran_dom and ran_consensus:
+        verifier: str | None = "dom+consensus"
+    elif ran_dom:
+        verifier = "dom_consistency"
+    elif ran_consensus:
         verifier = "consensus_only"
+    else:
+        verifier = None
 
     obs = ObservationProvenance(
         observation_id=make_id("obs"),

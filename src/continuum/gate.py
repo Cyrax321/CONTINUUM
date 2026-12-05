@@ -30,13 +30,16 @@ intent, and silently letting everything through would defeat it.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from continuum.actions.idempotency import idempotency_key
 from continuum.events import EventType
+
+if TYPE_CHECKING:
+    from continuum.adapters.verification import ConsensusResult, SecondModelConfig
 
 __all__ = [
     "DEFAULT_GATE_CONFIG_PATH",
@@ -49,6 +52,7 @@ __all__ = [
     "is_memory_key",
     "split_memory_key",
     "load_gate_config",
+    "load_second_model_config",
     "normalize_key_value",
     "render_key",
     "derive_memory_key",
@@ -220,6 +224,8 @@ class Decision:
     #: resembles by resource tokens. Non-empty only on unclaimed denials that
     #: look like deliberate divergence after a restore, never on allow.
     fork_candidates: tuple[Any, ...] = ()
+    #: Optional second-model consensus verdict when enabled in gate config (#2168).
+    consensus: ConsensusResult | None = None
 
 
 def is_memory_template(template: str) -> bool:
@@ -289,12 +295,30 @@ def load_gate_config(path: Path) -> dict[str, dict[str, Any]] | None:
         raise GateConfigError(f"{location} is not valid JSON ({exc})") from exc
     if not isinstance(raw, dict) or not isinstance(raw.get("tools", {}), dict):
         raise GateConfigError(f"{location}: expected {{'tools': {{...}}}}")
+    raw_second_model = raw.get("second_model")
+    if raw_second_model is not None:
+        from continuum.adapters.verification import parse_second_model_config
+
+        try:
+            parse_second_model_config(raw_second_model, location=f"{location}: second_model")
+        except ValueError as exc:
+            raise GateConfigError(str(exc)) from exc
     tools = raw.get("tools") or {}
     for tool, spec in tools.items():
         if not isinstance(spec, dict) or not isinstance(spec.get("key_template"), str):
             raise GateConfigError(f"{location}: tool {tool!r} needs a string 'key_template'")
         if spec.get("action_type") is not None and not isinstance(spec.get("action_type"), str):
             raise GateConfigError(f"{location}: tool {tool!r} 'action_type' must be a string")
+        raw_tool_second_model = spec.get("second_model")
+        if raw_tool_second_model is not None:
+            from continuum.adapters.verification import parse_second_model_config
+
+            try:
+                parse_second_model_config(
+                    raw_tool_second_model, location=f"{location}: tool {tool!r} second_model"
+                )
+            except ValueError as exc:
+                raise GateConfigError(str(exc)) from exc
         raw_similarity = spec.get("similarity")
         if raw_similarity is not None:
             # Validated here rather than at classify time so a typo in the
@@ -333,6 +357,28 @@ def load_gate_config(path: Path) -> dict[str, dict[str, Any]] | None:
                     f"must include placeholders {required_fields}, missing {missing}"
                 )
     return tools
+
+
+def load_second_model_config(path: Path) -> SecondModelConfig | None:
+    """Read optional ``second_model`` configuration from ``gate.json`` (issue #2168)."""
+    if not path.exists():
+        return None
+    location = path.resolve()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise GateConfigError(f"{location} is not valid JSON ({exc})") from exc
+    if not isinstance(raw, dict):
+        raise GateConfigError(f"{location}: expected {{'tools': {{...}}}}")
+    section = raw.get("second_model")
+    if section is None:
+        return None
+    from continuum.adapters.verification import parse_second_model_config
+
+    try:
+        return parse_second_model_config(section, location=f"{location}: second_model")
+    except ValueError as exc:
+        raise GateConfigError(str(exc)) from exc
 
 
 def normalize_key_value(value: Any) -> Any:
@@ -426,6 +472,40 @@ def derive_memory_key(
     return rendered
 
 
+def _apply_second_model_consensus(
+    decision: Decision,
+    *,
+    tool_name: str,
+    tool_input: Mapping[str, Any],
+    second_model: SecondModelConfig | Mapping[str, Any] | None,
+    consensus_verifier: Callable[[str], Any] | None,
+    primary_reasoning: str,
+) -> Decision:
+    if not decision.allow or (second_model is None and consensus_verifier is None):
+        return decision
+    from continuum.security.trust_gate import verify_action
+
+    try:
+        result = verify_action(
+            action=tool_name,
+            context=tool_input,
+            primary_reasoning=primary_reasoning,
+            config=second_model,
+            verifier=consensus_verifier,
+        )
+    except ValueError as exc:
+        return Decision(False, f"gate configuration error: {exc}")
+
+    if not result.agreed:
+        prefix = (
+            "SECOND_MODEL_DISAGREED" if result.status == "disagreed" else "SECOND_MODEL_UNAVAILABLE"
+        )
+        return Decision(False, f"{prefix}: {result.reason}", consensus=result)
+    return Decision(
+        True, decision.reason, fork_candidates=decision.fork_candidates, consensus=result
+    )
+
+
 def decide(
     config: Mapping[str, Mapping[str, Any]] | None,
     tool_name: str,
@@ -435,6 +515,9 @@ def decide(
     actions_by_key: Mapping[str, Any],
     storage: Any | None = None,
     consumed_authorities: Mapping[str, Any] | None = None,
+    second_model: SecondModelConfig | Mapping[str, Any] | None = None,
+    consensus_verifier: Callable[[str], Any] | None = None,
+    primary_reasoning: str | None = None,
 ) -> Decision:
     """Decide whether one tool call may proceed.
 
@@ -445,8 +528,55 @@ def decide(
     lookup via the ledger's ``action_index`` also denies a duplicate that
     was completed in another run, which is the cross-run tenancy guarantee
     for memory writes (issue #565). Authority resurrection is also checked
-    when ``consumed_authorities`` is supplied (issue #289b).
+    when ``consumed_authorities`` is supplied (issue #289b). When
+    ``second_model`` or ``consensus_verifier`` is provided for an allowed
+    gated call, second-model consensus runs before permitting execution.
     """
+    verdict = _decide_core(
+        config,
+        tool_name,
+        tool_input,
+        run_id=run_id,
+        actions_by_key=actions_by_key,
+        storage=storage,
+        consumed_authorities=consumed_authorities,
+    )
+    if not verdict.allow:
+        return verdict
+    spec = config.get(tool_name) if config is not None else None
+    if config is not None and spec is None:
+        return verdict
+    effective_sm = (
+        spec.get("second_model")
+        if isinstance(spec, Mapping) and spec.get("second_model") is not None
+        else second_model
+    )
+    reasoning_text = (
+        primary_reasoning
+        if primary_reasoning is not None
+        else str(tool_input.get("reasoning", "") or "")
+    )
+    return _apply_second_model_consensus(
+        verdict,
+        tool_name=tool_name,
+        tool_input=tool_input,
+        second_model=effective_sm,
+        consensus_verifier=consensus_verifier,
+        primary_reasoning=reasoning_text,
+    )
+
+
+def _decide_core(
+    config: Mapping[str, Mapping[str, Any]] | None,
+    tool_name: str,
+    tool_input: Mapping[str, Any],
+    *,
+    run_id: str,
+    actions_by_key: Mapping[str, Any],
+    storage: Any | None = None,
+    consumed_authorities: Mapping[str, Any] | None = None,
+) -> Decision:
+    """Evaluate ledger, authority, and key rules prior to second-model consensus."""
     # Authority resurrection check (issue #289b): if any string value in the
     # tool input matches a consumed authority, refuse before any ledger check.
     # The check is value-based rather than field-name based so that drift in

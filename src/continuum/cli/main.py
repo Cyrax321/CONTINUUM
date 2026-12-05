@@ -60,6 +60,7 @@ from continuum.gate import (
     GateConfigError,
     collect_consumed_authorities,
     load_gate_config,
+    load_second_model_config,
 )
 from continuum.gate import (
     decide as gate_decide,
@@ -4594,6 +4595,7 @@ def cmd_gate(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
     config_path = Path(args.config) if args.config else Path(DEFAULT_GATE_CONFIG_PATH)
     try:
         config = load_gate_config(config_path)
+        second_model = load_second_model_config(config_path)
     except GateConfigError as exc:
         print(f"gate: {exc}; denying until it is fixed", file=err)
         return 2
@@ -4623,6 +4625,8 @@ def cmd_gate(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
     history = storage.read_all_events(run_id) if run_id is not None else []
     actions_by_key = fold_action_events(history)
     consumed = collect_consumed_authorities(history)
+    raw_reasoning = raw.get("reasoning") or raw.get("primary_reasoning")
+    primary_reasoning = str(raw_reasoning) if raw_reasoning is not None else None
     decision = gate_decide(
         config,
         tool_name,
@@ -4630,11 +4634,30 @@ def cmd_gate(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
         run_id=run_id or "",
         actions_by_key=actions_by_key,
         consumed_authorities=consumed,
+        second_model=second_model,
+        primary_reasoning=primary_reasoning,
     )
+    consensus_payload = decision.consensus.to_dict() if decision.consensus is not None else None
     if decision.allow:
+        text_msg = f"[ok] allow: {decision.reason}"
+        if decision.consensus is not None:
+            text_msg += (
+                f" [consensus: {decision.consensus.status}"
+                + (
+                    f" fallback={decision.consensus.fallback_applied}"
+                    if decision.consensus.fallback_applied
+                    else ""
+                )
+                + f" conf={decision.consensus.confidence:.2f}]"
+            )
         _emit(
-            {"allow": True, "reason": decision.reason, "tool": tool_name},
-            f"[ok] allow: {decision.reason}",
+            {
+                "allow": True,
+                "reason": decision.reason,
+                "tool": tool_name,
+                **({"consensus": consensus_payload} if consensus_payload is not None else {}),
+            },
+            text_msg,
             as_json=args.json,
             stream=out,
             palette=getattr(args, "_palette", None),
@@ -4644,7 +4667,12 @@ def cmd_gate(args: argparse.Namespace, storage: Storage, out: Any, err: Any) -> 
     # the actionable reason must live there; stdout keeps the machine view.
     print(f"[!!] deny: {decision.reason}", file=err)
     _emit(
-        {"allow": False, "reason": decision.reason, "tool": tool_name},
+        {
+            "allow": False,
+            "reason": decision.reason,
+            "tool": tool_name,
+            **({"consensus": consensus_payload} if consensus_payload is not None else {}),
+        },
         "",
         as_json=args.json,
         stream=out,
