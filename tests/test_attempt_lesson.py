@@ -654,3 +654,90 @@ def test_render_attempt_lesson_empty_attempt_id_with_falsified() -> None:
     }
     id_lines = render_attempt_lesson(id_only)
     assert id_lines == ["attempt attempt_42"]
+
+
+def test_build_attempt_lesson_shrinks_oversized_scars_within_2048_bytes() -> None:
+    """The adaptive shrink loop must trim scar_action_ids to remain within 2048 bytes (#1966)."""
+    import signal
+    from types import SimpleNamespace
+
+    from continuum.models import (
+        Action,
+        Component,
+        ComponentValidationEntry,
+        StateStatus,
+        StateValidationResult,
+    )
+    from continuum.recovery.summary import _lesson_total_bytes
+
+    report = StateValidationResult(
+        run_id="run_1",
+        statuses=[
+            ComponentValidationEntry(
+                component=Component.EXTERNAL_DEPENDENCY,
+                component_id="dep_1",
+                status=StateStatus.STALE,
+                detail="e" * 900,
+            ),
+            ComponentValidationEntry(
+                component=Component.GOAL,
+                component_id=None,
+                status=StateStatus.STALE,
+                detail="a" * 900,
+            ),
+        ],
+        safe_to_resume=False,
+        reason="goal went stale",
+    )
+    decision = SimpleNamespace(
+        run_id="run_1",
+        rationale=("the goal was not achieved",),
+        validation=SimpleNamespace(report=report),
+        restored=None,
+        uncertain_actions=[
+            Action(run_id="run_1", action_type="shell", action_id="s" * 200) for _ in range(16)
+        ],
+    )
+
+    # Guard against the infinite-loop hang on unpatched shrink logic (Unix).
+    has_alarm = hasattr(signal, "SIGALRM")
+    if has_alarm:
+
+        def _timeout_handler(signum: int, frame: object) -> None:
+            raise TimeoutError("build_attempt_lesson hung in shrink loop")
+
+        prev_handler = signal.signal(signal.SIGALRM, _timeout_handler)
+        signal.alarm(3)
+    try:
+        lesson = build_attempt_lesson(decision)
+    finally:
+        if has_alarm:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, prev_handler)
+
+    assert _lesson_total_bytes(lesson) <= 2048
+
+    # Case without validation / evidence: oversized scars alone must be trimmed.
+    decision_no_val = SimpleNamespace(
+        run_id="run_1",
+        rationale=("the goal was not achieved",),
+        validation=None,
+        restored=None,
+        uncertain_actions=[
+            Action(run_id="run_1", action_type="shell", action_id="s" * 200) for _ in range(16)
+        ],
+    )
+    lesson_no_val = build_attempt_lesson(decision_no_val)
+    assert _lesson_total_bytes(lesson_no_val) <= 2048
+
+    # Single oversized scar item must shrink all the way down if needed.
+    decision_single_scar = SimpleNamespace(
+        run_id="run_1",
+        rationale=("r" * 400,),
+        validation=None,
+        restored=None,
+        uncertain_actions=[Action(run_id="run_1", action_type="shell", action_id="x" * 2500)],
+    )
+    lesson_single_scar = build_attempt_lesson(decision_single_scar)
+    assert _lesson_total_bytes(lesson_single_scar) <= 2048
+    assert all(len(s) <= 512 for s in lesson_single_scar.scar_action_ids)

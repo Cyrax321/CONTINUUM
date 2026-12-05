@@ -227,6 +227,14 @@ def _lesson_total_bytes(lesson: Any) -> int:
     return len(json.dumps(lesson.model_dump(mode="json"), sort_keys=True).encode())
 
 
+def _shrink_list_field(items: list[str]) -> list[str]:
+    """Drop the trailing item, or halve a single remaining item to empty."""
+    if len(items) > 1:
+        return items[:-1]
+    half = len(items[0]) // 2
+    return [items[0][:half]] if half > 0 else []
+
+
 def build_attempt_lesson(
     decision: Any,
     *,
@@ -277,7 +285,7 @@ def build_attempt_lesson(
                 env_delta = _truncate(detail, ATTEMPT_LESSON_FIELD_CAP)
                 break
     scar_ids = [str(getattr(action, "action_id", "") or "") for action in scars]
-    scar_ids = [sid for sid in scar_ids if sid]
+    scar_ids = [_truncate(str(sid), ATTEMPT_LESSON_FIELD_CAP) for sid in scar_ids if sid]
     from continuum.recovery.summary import _avoid_rules
 
     avoid_rules = _avoid_rules(statuses, scars)
@@ -313,20 +321,25 @@ def build_attempt_lesson(
         current = getattr(lesson, largest)
         if not current:
             if lesson.source_evidence:
-                trimmed = list(lesson.source_evidence)
-                trimmed = (
-                    trimmed[:-1]
-                    if len(trimmed) > 1
-                    else [trimmed[0][: max(len(trimmed[0]) // 2, 0)]]
+                lesson = lesson.model_copy(
+                    update={"source_evidence": _shrink_list_field(list(lesson.source_evidence))}
                 )
-                lesson = lesson.model_copy(update={"source_evidence": trimmed})
+                continue
+            if lesson.scar_action_ids:
+                lesson = lesson.model_copy(
+                    update={"scar_action_ids": _shrink_list_field(list(lesson.scar_action_ids))}
+                )
                 continue
             break
         truncated = current[: max(len(current) // 2, 0)]
         lesson = lesson.model_copy(update={largest: truncated})
         if _lesson_total_bytes(lesson) <= 2048:
             break
-        if all(len(getattr(lesson, name)) == 0 for name in fields) and not lesson.source_evidence:
+        if (
+            all(len(getattr(lesson, name)) == 0 for name in fields)
+            and not lesson.source_evidence
+            and not lesson.scar_action_ids
+        ):
             break
     return lesson
 
