@@ -15,6 +15,11 @@ from typing import Any
 
 from continuum.benchmark.phase6.metrics import BenchmarkReport
 
+# Version of the shared report envelope below (issue #293). Bump only when
+# envelope keys are removed or change meaning; additive summary metrics do
+# not bump it. Consumers should read schema_version before assuming a shape.
+SCHEMA_VERSION = 1
+
 
 def _mean_over(values: list[Any]) -> Any:
     """Mean of a collected metric, or 0 when nothing reported it.
@@ -36,6 +41,7 @@ def emit_fault_injection_report(
     The report uses the shared envelope:
     {
       "benchmark": "fault-injection",
+      "schema_version": 1,
       "generated_at": "...",
       "summary": {
         "total": ...,
@@ -94,6 +100,7 @@ def emit_fault_injection_report(
 
     envelope = {
         "benchmark": benchmark_name,
+        "schema_version": SCHEMA_VERSION,
         "generated_at": report.generated_at.isoformat(),
         "summary": fault_summary,
         "results": [r.model_dump(mode="json") for r in report.results],

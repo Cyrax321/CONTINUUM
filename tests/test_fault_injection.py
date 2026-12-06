@@ -92,6 +92,8 @@ def test_shared_emitter_schema_with_horizon() -> None:
         data = json.loads(Path(json_path).read_text())
         # Shared envelope checks
         assert data["benchmark"] == "fault-injection"
+        # Versioned envelope (issue #293): consumers may key off this.
+        assert data["schema_version"] == 1
         assert "generated_at" in data
         assert "summary" in data
         assert "results" in data

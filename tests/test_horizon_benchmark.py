@@ -328,6 +328,9 @@ def test_shared_emitter_schema_with_fault_injection() -> None:
         hj_data = json.loads(Path(hj).read_text(encoding="utf-8"))
         for data in (fj_data, hj_data):
             assert "benchmark" in data
+            # Versioned shared envelope (issue #293): both emitters must
+            # agree on one version or the scorecards are not comparable.
+            assert data["schema_version"] == 1
             assert "generated_at" in data
             assert "summary" in data
             assert "results" in data
@@ -335,6 +338,10 @@ def test_shared_emitter_schema_with_fault_injection() -> None:
                 assert "scenario" in r
                 assert "outcome" in r
                 assert "metrics" in r
+        from benchmarks.fault_injection.emitter import SCHEMA_VERSION as FAULT_SCHEMA_VERSION
+        from benchmarks.horizon.emitter import SCHEMA_VERSION as HORIZON_SCHEMA_VERSION
+
+        assert FAULT_SCHEMA_VERSION == HORIZON_SCHEMA_VERSION == 1
 
 
 @pytest.mark.slow

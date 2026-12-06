@@ -270,6 +270,22 @@ Side effects performed: 630  Duplicate re-attempts refused by the ledger: 79
 Fault-injection: 7 scenarios, detection 1.0, unsafe 0.0
 <!-- BENCH:END -->
 
+### Benchmark your framework
+
+The suites above form a recovery-correctness grader (issue #293) that
+scores any framework on the same fault schedules: duplicate side effects
+after a hard kill, stale-state actions after resume, correct recovery
+verdicts, and the token/storage cost of resuming. Implement the driver
+protocol (`Baseline` in `continuum.benchmark.baselines`: a `name` plus
+`run(storage, run_id)`), run it through `benchmarks/fault_injection/` or
+`benchmarks/horizon/`, and submit the emitted JSON and Markdown scorecard
+(`schema_version` 1 envelope) with your driver. Scoring is out of band:
+the grader reads side effects from the effects log and ledger, never from
+agent self-report. The scenario format, metric formulas, and submission
+steps are documented in [benchmarks/README.md](benchmarks/README.md#recovery-correctness-grader-scenario-format-and-scorecard-issue-293);
+durable token/storage cost comparisons live in
+[references/bench.md](references/bench.md#token-and-storage-cost-of-durability-issue-297).
+
 ## MCP Integration
 
 CONTINUUM ships an MCP server so an agent can record progress, checkpoint, and route external side effects through the ledger without embedding the library:

@@ -12,6 +12,11 @@ from typing import Any
 
 from continuum.benchmark.phase6.metrics import BenchmarkReport
 
+# Version of the shared report envelope below (issue #293). Must stay in
+# step with benchmarks/fault_injection/emitter.py SCHEMA_VERSION: both
+# suites emit the same envelope shape, only summary metrics differ.
+SCHEMA_VERSION = 1
+
 
 def emit_horizon_report(
     report: BenchmarkReport, out_path: str | Path, benchmark_name: str = "horizon"
@@ -20,6 +25,7 @@ def emit_horizon_report(
 
     {
       "benchmark": "horizon",
+      "schema_version": 1,
       "generated_at": "...",
       "summary": {
         "total": ...,
@@ -84,6 +90,7 @@ def emit_horizon_report(
 
     envelope = {
         "benchmark": benchmark_name,
+        "schema_version": SCHEMA_VERSION,
         "generated_at": report.generated_at.isoformat(),
         "summary": horizon_summary,
         "results": [r.model_dump(mode="json") for r in report.results],
