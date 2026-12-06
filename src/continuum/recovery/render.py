@@ -181,15 +181,19 @@ def render_decision(
 
     rationale_html = ""
     if decision.rationale:
-        rationale_html = "<ul>" + "".join(
-            f"<li>because {html.escape(r)}</li>" for r in decision.rationale
-        ) + "</ul>"
+        rationale_html = (
+            "<ul>"
+            + "".join(f"<li>because {html.escape(r)}</li>" for r in decision.rationale)
+            + "</ul>"
+        )
 
     risk_html = ""
     if decision.contract.triggering_risks:
         risk_html = (
             "<p><b>Triggering risks:</b> "
-            + ", ".join(f"<code>{html.escape(r)}</code>" for r in decision.contract.triggering_risks)
+            + ", ".join(
+                f"<code>{html.escape(r)}</code>" for r in decision.contract.triggering_risks
+            )
             + "</p>"
         )
 
@@ -205,7 +209,9 @@ def render_decision(
 
     repairs_html = ""
     if decision.plan:
-        repairs_html = f"<p><b>Repairs required:</b></p><pre>{html.escape(decision.plan.render())}</pre>"
+        repairs_html = (
+            f"<p><b>Repairs required:</b></p><pre>{html.escape(decision.plan.render())}</pre>"
+        )
 
     family_html = ""
     if family_blocked and family_rationale:
@@ -410,7 +416,9 @@ def render_prefix_trust(advisory: dict[str, Any] | None, style: str = "cli") -> 
     goal = float(breakdown.get("goal", 1.0))
     evidence = float(breakdown.get("evidence", 1.0))
     if style in ("cli", "tui"):
-        return f"Prefix trust: {score:.3f} (role={role:.3f} goal={goal:.3f} evidence={evidence:.3f})"
+        return (
+            f"Prefix trust: {score:.3f} (role={role:.3f} goal={goal:.3f} evidence={evidence:.3f})"
+        )
     return (
         '<div style="margin:8px 0;padding:8px;border:1px solid #ccc">'
         f"<b>Advisory prefix trust:</b> {score:.3f} "

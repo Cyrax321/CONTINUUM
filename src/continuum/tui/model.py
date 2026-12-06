@@ -235,9 +235,7 @@ def recovery_lines(storage: Storage, run_id: str) -> list[str]:
     try:
         from continuum.recovery.health import advisory_for_storage
 
-        liveness_text = render_liveness_advisory(
-            advisory_for_storage(storage, run_id), style="tui"
-        )
+        liveness_text = render_liveness_advisory(advisory_for_storage(storage, run_id), style="tui")
         if liveness_text:
             lines += ["", liveness_text]
     except Exception:

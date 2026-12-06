@@ -138,9 +138,7 @@ async def test_fork_restore_and_precondition_refusal_over_mcp(
     )
     restore_data = json.loads(ok_restore.content[0].text)
     assert restore_data["anchor_sequence"] == anchor_seq
-    restored_events = [
-        e for e in store.read_events("run_edit") if e.type is EventType.RUN_RESTORED
-    ]
+    restored_events = [e for e in store.read_events("run_edit") if e.type is EventType.RUN_RESTORED]
     assert restored_events and restored_events[-1].source is Origin.HUMAN
 
 

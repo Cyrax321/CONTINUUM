@@ -2094,9 +2094,7 @@ def build_server(
         anchor_seq: int | None = anchor
         if to_recovery_anchor:
             if target is not None or anchor is not None:
-                raise ValueError(
-                    "to_recovery_anchor cannot be combined with target or anchor"
-                )
+                raise ValueError("to_recovery_anchor cannot be combined with target or anchor")
             found = CheckpointManager(ctx.storage).last_recovery_anchor(run_id)
             if found is None:
                 raise ValueError(f"run {run_id!r} has no recovery anchor")
