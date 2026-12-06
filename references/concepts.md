@@ -126,5 +126,36 @@ Before allowing resume, CONTINUUM generates a deterministic, machine-readable co
 }
 ```
 
+### Constraint Pinning
+
+Standing governance constraints live in the operator-owned
+`.continuum/constraints.json` registry, outside the agent's context. The
+loader in `continuum.security.constraints` validates the schema and rejects
+anything not operator-authored: pins whose origin is self-certified
+(`EXTERNAL_AGENT`, `LLM`, `IMPORTED`) never load, matching the
+no-self-certification guarantee used everywhere else. Each pin is recorded
+in the hash-chained log as `CONSTRAINT_PINNED` with a digest of its text.
+
+At compaction and checkpoint boundaries, `reinject_constraint_pins` verifies
+each pin against the live tail, re-injects the pinned text verbatim through
+the checkpoint manager hook, and records the outcome as
+`CONSTRAINT_PINS_VERIFIED` or `CONSTRAINT_PIN_DROPPED`. The seams that
+render recovery context (resume briefing, dashboard, MCP read tools, and
+the CLI report paths) surface pin status through the shared
+`constraint_pins_payload`, including the confirmation deadline computed from
+`pinned_at + grace_seconds`. A dropped, unanchored, or violated `hard` pin
+escalates the open branch to `REQUIRES_REVIEW` in the recovery engine
+(issue #1414); softer pins report status without changing the verdict.
+
+Limitations, honestly: pinning defends the boundary CONTINUUM controls.
+It cannot defend against an adversary who can also suppress the pin buffer,
+rewrite the registry file, or flood the context so aggressively that every
+seam is bypassed before verification runs. It preserves the operator's
+rules across compaction; it does not make the agent obey them, and it is
+not a memory system: pinned constraints are operator-authored rules, not
+learned facts. The full guide, including the fault-injection tests that
+simulate the volume and summarizer-injection compaction variants, is in
+[docs/guides/constraint-pinning.md](../docs/guides/constraint-pinning.md).
+
 ---
 

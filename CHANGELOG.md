@@ -45,6 +45,12 @@ Test counts: ~5100 collected on a minimal env.
   (authenticated and allowlisted, confirmation secret waived only because parking
   grants nothing), and the `continuum review` operator surface with its
   hash-chained fatigue telemetry events. Docs only; behaviour shipped in #1409 to #1411.
+- **Constraint pinning concept documentation (#301).**
+  `references/concepts.md` gains a Constraint Pinning section covering the operator-owned
+  registry and origin checks, `CONSTRAINT_PINNED` / `CONSTRAINT_PINS_VERIFIED` /
+  `CONSTRAINT_PIN_DROPPED` events, hard-pin escalation to `REQUIRES_REVIEW`, pin status in
+  recovery context, and an honest limitations paragraph. Docs only; behaviour was pinned
+  by the #1412 to #1414 sub-issues and their tests.
 - **Coverage for the lease coordinator's naive timestamps, URL resolution, and
   SQLite close (#2137).**
   `tests/test_lease.py` pins `_to_epoch`'s naive-datetime-as-UTC fallback (so naive
