@@ -45,6 +45,11 @@ Test counts: ~5100 collected on a minimal env.
   (authenticated and allowlisted, confirmation secret waived only because parking
   grants nothing), and the `continuum review` operator surface with its
   hash-chained fatigue telemetry events. Docs only; behaviour shipped in #1409 to #1411.
+- **Liveness watchdog concept documentation (#302).**
+  `references/concepts.md` gains a Liveness Watchdog section covering the cadence
+  contract schema, read-path evaluation with injected clocks, the
+  `LIVENESS_SILENCE_DETECTED` / `LIVENESS_RECOVERED` events, breach mapping to `WAIT`,
+  `continuum watch` with fail-open webhooks, and honest limitations. Docs only.
 - **Constraint pinning concept documentation (#301).**
   `references/concepts.md` gains a Constraint Pinning section covering the operator-owned
   registry and origin checks, `CONSTRAINT_PINNED` / `CONSTRAINT_PINS_VERIFIED` /

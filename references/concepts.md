@@ -157,5 +157,33 @@ learned facts. The full guide, including the fault-injection tests that
 simulate the volume and summarizer-injection compaction variants, is in
 [docs/guides/constraint-pinning.md](../docs/guides/constraint-pinning.md).
 
+### Liveness Watchdog
+
+Silence is a recovery signal. A run whose last event is older than its
+cadence contract allows may be deadlocked, wedged on a hung tool call, or
+killed outside CONTINUUM's visibility, and no event-driven trigger can
+fire to notice. The cadence contract (`.continuum/liveness.json`, loaded by
+`continuum.recovery.health.load_cadence_contract`) declares
+`max_silence_seconds` plus per-phase overrides such as `open_claim`, and is
+operator-editable per run. Read paths (validate, resume, dashboard, MCP
+read tools, and `continuum watch`) evaluate the contract against the last
+append timestamp with an injectable clock, so tests never sleep.
+
+`continuum watch` is the active form: on a breach it appends
+`LIVENESS_SILENCE_DETECTED` to the hash-chained log, on recovery
+`LIVENESS_RECOVERED`, and it can notify by webhook with fail-open
+delivery. The recovery engine maps a breach to `WAIT`, never an automatic
+rollback: silence is an observable fact, not a diagnosis, and waking a
+stale run needs a human decision. Resume contracts therefore carry a
+liveness section (last append age, breach state) for the fresh session.
+
+Limitations, honestly: watchdog granularity is bounded by whoever runs
+the read path. A fully isolated crashed host is invisible until something
+polls it, and a run that keeps appending heartbeats without progressing
+looks alive to this signal. The watchdog asserts that nothing happened;
+it never infers why, and it never kills, restarts, or supervises the run.
+The operator guide is in
+[docs/guides/liveness-watch.md](../docs/guides/liveness-watch.md).
+
 ---
 
