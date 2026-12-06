@@ -8,7 +8,12 @@ from pathlib import Path
 import pytest
 
 from continuum.events import EventLog, EventType
-from continuum.models import ActionRecordPayload, DecisionPayload
+from continuum.models import (
+    ActionRecordPayload,
+    DecisionPayload,
+    EvidencePayload,
+    FindingPayload,
+)
 from continuum.storage.sqlite import SQLiteStorage
 
 
@@ -232,4 +237,99 @@ def test_finding_caused_by_caps_are_enforced() -> None:
             run_id,
             EventType.FINDING_ADDED,
             {"finding_id": "f1", "claim": "c", "caused_by": ["x" * 129]},
+        )
+
+
+def test_evidence_and_finding_payloads_default_caused_by_to_empty() -> None:
+    assert EvidencePayload().caused_by == []
+    assert FindingPayload(claim="c").caused_by == []
+    restored = FindingPayload.model_validate({"finding_id": "f1", "claim": "c"})
+    assert restored.caused_by == []
+
+
+def test_evidence_and_finding_payload_caps_are_enforced() -> None:
+    with pytest.raises(ValueError, match="at most 32"):
+        EvidencePayload(caused_by=[f"e{i}" for i in range(33)])
+    with pytest.raises(ValueError, match="1-128"):
+        EvidencePayload(caused_by=[""])
+    with pytest.raises(ValueError, match="at most 32"):
+        FindingPayload(claim="c", caused_by=[f"e{i}" for i in range(33)])
+    with pytest.raises(ValueError, match="1-128"):
+        FindingPayload(claim="c", caused_by=["x" * 129])
+    ok = FindingPayload(claim="c", caused_by=["x" * 128])
+    assert len(ok.caused_by[0]) == 128
+
+
+def test_evidence_caused_by_links_in_graph() -> None:
+    """EVIDENCE_ADDED accepts caused_by and the graph gains the edge (#597)."""
+    from continuum.models import Run
+    from continuum.provenance.graph import build_provenance_graph
+
+    storage = SQLiteStorage(":memory:")
+    run_id = "run_evidence_links"
+    storage.create_run(Run(run_id=run_id, goal="g"))
+    ev = storage.append_event(run_id, EventType.EVIDENCE_ADDED, {"evidence_id": "ev1"})
+    derived = storage.append_event(
+        run_id,
+        EventType.EVIDENCE_ADDED,
+        EvidencePayload(evidence_id="ev2", caused_by=[ev.event_id]).model_dump(),
+    )
+    assert derived.payload["caused_by"] == [ev.event_id]
+    finding = storage.append_event(
+        run_id,
+        EventType.FINDING_ADDED,
+        FindingPayload(finding_id="f1", claim="c", caused_by=[derived.event_id]).model_dump(),
+    )
+    graph = build_provenance_graph(storage.read_events(run_id))
+    assert derived.event_id in graph.edges[ev.event_id]
+    assert finding.event_id in graph.edges[derived.event_id]
+
+
+def test_evidence_unknown_caused_by_raises() -> None:
+    """Unknown ids are refused for evidence exactly as for decisions (#597)."""
+    from continuum.models import Run
+
+    storage = SQLiteStorage(":memory:")
+    run_id = "run_evidence_unknown"
+    storage.create_run(Run(run_id=run_id, goal="g"))
+    with pytest.raises(ValueError, match="unknown caused_by"):
+        storage.append_event(
+            run_id,
+            EventType.EVIDENCE_ADDED,
+            {"evidence_id": "ev1", "caused_by": ["event_nope_1"]},
+        )
+    log = EventLog()
+    ev = log.append(run_id + "_log", EventType.EVIDENCE_ADDED, {"evidence_id": "ev1"})
+    with pytest.raises(ValueError, match="unknown caused_by"):
+        log.append(
+            run_id + "_log",
+            EventType.EVIDENCE_ADDED,
+            {"evidence_id": "ev2", "caused_by": ["nope"]},
+        )
+    ok = log.append(
+        run_id + "_log",
+        EventType.EVIDENCE_ADDED,
+        {"evidence_id": "ev2", "caused_by": [ev.event_id]},
+    )
+    assert ok.payload["caused_by"] == [ev.event_id]
+
+
+def test_evidence_caused_by_caps_are_enforced_via_storage() -> None:
+    """The 32-id and 1-128-char caps apply to evidence at write time (#597)."""
+    from continuum.models import Run
+
+    storage = SQLiteStorage(":memory:")
+    run_id = "run_evidence_caps"
+    storage.create_run(Run(run_id=run_id, goal="g"))
+    with pytest.raises(ValueError, match="at most 32"):
+        storage.append_event(
+            run_id,
+            EventType.EVIDENCE_ADDED,
+            {"evidence_id": "ev1", "caused_by": [f"e{i}" for i in range(33)]},
+        )
+    with pytest.raises(ValueError, match="1-128"):
+        storage.append_event(
+            run_id,
+            EventType.EVIDENCE_ADDED,
+            {"evidence_id": "ev1", "caused_by": ["x" * 129]},
         )

@@ -840,7 +840,22 @@ def cmd_provenance(args: argparse.Namespace, storage: Storage, out: Any, err: An
     if getattr(args, "dot", False):
         from continuum.provenance.graph import to_dot
 
-        dot = to_dot(graph)
+        # DOT paging follows the same display-only bounds as the text
+        # listing (issue #597): refuse limit < 1 / offset < 0 the same way,
+        # and let to_dot slice the page in sequence order.
+        page = _page_bounds(
+            len(graph.nodes),
+            getattr(args, "limit", None),
+            getattr(args, "offset", None) or 0,
+            err,
+        )
+        if page is None:
+            return ExitCode.ERROR
+        dot = to_dot(
+            graph,
+            limit=getattr(args, "limit", None),
+            offset=getattr(args, "offset", None) or 0,
+        )
         if getattr(args, "json", False):
             _emit({"run_id": args.run_id, "dot": dot}, "", as_json=True, stream=out)
         else:
@@ -5954,7 +5969,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     prov_parser = with_run(add("provenance", cmd_provenance, "Show provenance DAG. Read-only."))
     prov_parser.add_argument(
-        "--dot", action="store_true", help="emit Graphviz DOT with per-node Origin color"
+        "--dot",
+        action="store_true",
+        help="emit Graphviz DOT with per-node Origin color; --limit/--offset page the nodes",
     )
     prov_parser.add_argument(
         "--limit",

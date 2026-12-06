@@ -51,7 +51,7 @@ continuum mcp remove                             # remove the registration insta
 continuum mcp doctor --timeout 15                 # diagnose host connection failures. read-only
 continuum health <run_id>                        # advisory prefix-trust health check
 continuum impact <run_id> --evidence <id>        # downstream impact of an evidence item
-continuum provenance <run_id>                    # show provenance DAG
+continuum provenance <run_id> [--dot] [--limit N] [--offset M] # show provenance DAG; --dot emits Graphviz, paging is display-only
 continuum evidence-chain <run_id>                # correlate actions with tool observations
       [--action-key <k>] [--correlation-id <id>] [--unmatched-only]
 continuum report --trajectory <run_id>           # claims, uncertain side effects, scar rate, stall sites

@@ -48,6 +48,8 @@ __all__ = [
     "utcnow",
     "DecisionPayload",
     "ActionRecordPayload",
+    "EvidencePayload",
+    "FindingPayload",
     "Goal",
     "PlanStep",
     "Progress",
@@ -393,6 +395,37 @@ class DecisionPayload(BaseModel):
         return value
 
 
+class EvidencePayload(BaseModel):
+    """Payload for EVIDENCE_ADDED (issue #597).
+
+    ``caused_by`` records the event ids that caused this evidence item
+    (for example a derived artefact caused by the observation it was
+    computed from). Optional, at most 32 ids of 1-128 chars each, defaults
+    to [] for backward compat. Unknown ids are refused by the writer
+    (ValueError). Same contract as DecisionPayload.caused_by.
+    """
+
+    model_config = Frozen
+
+    evidence_id: str = Field(default_factory=lambda: make_id("evidence"))
+    summary: str = ""
+    source: str | None = None
+    checksum: str | None = None
+    caused_by: list[str] = Field(default_factory=list)
+
+    @field_validator("caused_by")
+    @classmethod
+    def _validate_caused_by(cls, value: list[str]) -> list[str]:
+        if len(value) > 32:
+            raise ValueError("caused_by must contain at most 32 ids")
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError("caused_by entries must be strings")
+            if not 1 <= len(item) <= 128:
+                raise ValueError("caused_by entries must be 1-128 chars")
+        return value
+
+
 class Evidence(BaseModel):
     """Verifiable artifact or source data supporting findings and decisions."""
 
@@ -405,6 +438,44 @@ class Evidence(BaseModel):
     status: StateStatus = StateStatus.VALID
     added_at: datetime = Field(default_factory=utcnow)
     provenance: Provenance = Field(default_factory=Provenance)
+
+
+class FindingPayload(BaseModel):
+    """Payload for FINDING_ADDED (issues #551, #597).
+
+    ``caused_by`` records the event ids that caused this finding, so a
+    finding derived from evidence links back to it. Optional, at most 32
+    ids of 1-128 chars each, defaults to [] for backward compat. Unknown
+    ids are refused by the writer (ValueError). Same contract as
+    DecisionPayload.caused_by.
+    """
+
+    model_config = Frozen
+
+    finding_id: str = Field(default_factory=lambda: make_id("finding"))
+    claim: str
+    evidence: list[str] = Field(default_factory=list)
+    confidence: float = 1.0
+    caused_by: list[str] = Field(default_factory=list)
+
+    @field_validator("confidence")
+    @classmethod
+    def _confidence_unit(cls, v: float) -> float:
+        if not 0.0 <= v <= 1.0:
+            raise ValueError("confidence must be within [0, 1]")
+        return v
+
+    @field_validator("caused_by")
+    @classmethod
+    def _validate_caused_by(cls, value: list[str]) -> list[str]:
+        if len(value) > 32:
+            raise ValueError("caused_by must contain at most 32 ids")
+        for item in value:
+            if not isinstance(item, str):
+                raise ValueError("caused_by entries must be strings")
+            if not 1 <= len(item) <= 128:
+                raise ValueError("caused_by entries must be 1-128 chars")
+        return value
 
 
 class Finding(BaseModel):

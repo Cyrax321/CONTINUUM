@@ -1,7 +1,8 @@
 """Provenance DAG projector for claim-level causal graph (issue #552).
 
-Builds a read-only DAG from events where DECISION_CREATED and ACTION_RECORDED
-carry ``caused_by: list[event_id]`` edges. Nodes are hash-chained events of
+Builds a read-only DAG from events where EVIDENCE_ADDED, FINDING_ADDED,
+DECISION_CREATED and ACTION_RECORDED carry ``caused_by: list[event_id]``
+edges. Nodes are hash-chained events of
 types EVIDENCE_ADDED, FINDING_ADDED, DECISION_CREATED, ACTION_RECORDED.
 Edges are caller-declared, never inferred. The graph is a pure fold over
 events, so it survives compaction when the caller supplies archived rows.
@@ -291,19 +292,40 @@ _ORIGIN_COLOR: dict[Origin, str] = {
 }
 
 
-def to_dot(graph: ProvenanceGraph) -> str:
-    """Emit Graphviz DOT with per-node Origin color (issue #554)."""
+def to_dot(graph: ProvenanceGraph, *, limit: int | None = None, offset: int = 0) -> str:
+    """Emit Graphviz DOT with per-node Origin color (issue #554).
+
+    ``limit``/``offset`` page the nodes in sequence order, mirroring the
+    CLI text listing (issue #597): only the page's nodes are emitted, and
+    an edge appears only when both endpoints are on the page. Paging is
+    display-only; the graph passed in is never mutated. With no paging
+    arguments the output is the full graph, byte-identical to the
+    pre-paging rendering. Invalid bounds raise ValueError, matching the
+    CLI refusal messages.
+    """
+    if limit is not None and limit < 1:
+        raise ValueError(f"--limit must be 1 or more (got {limit})")
+    if offset < 0:
+        raise ValueError(f"--offset must be 0 or more (got {offset})")
+    ordered = sorted(graph.nodes.values(), key=lambda n: n.sequence)
+    start = min(offset, len(ordered))
+    end = len(ordered) if limit is None else min(len(ordered), start + limit)
+    shown = ordered[start:end]
+    shown_ids = {node.event_id for node in shown}
     lines = ["digraph provenance {"]
     lines.append("  rankdir=LR;")
     lines.append("  node [shape=box, style=filled];")
-    for node in sorted(graph.nodes.values(), key=lambda n: n.sequence):
+    for node in shown:
         color = _ORIGIN_COLOR.get(node.origin, "white")
         label = f"{node.type.value}\\n{node.event_id[:8]}\\n{node.origin.value}"
         # Escape quotes in label
         label = label.replace('"', '\\"')
         lines.append(f'  "{node.event_id}" [label="{label}", fillcolor="{color}"];')
     for parent, children in graph.edges.items():
+        if parent not in shown_ids:
+            continue
         for child in children:
-            lines.append(f'  "{parent}" -> "{child}";')
+            if child in shown_ids:
+                lines.append(f'  "{parent}" -> "{child}";')
     lines.append("}")
     return "\n".join(lines)

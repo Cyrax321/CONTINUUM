@@ -28,6 +28,16 @@ Test counts: ~5100 collected on a minimal env.
   covers `_pin_marker_for_id`, the exact `grace_deadline` computation and its
   overflow fallback to `None`, and pins the current naive-`pinned_at` raise.
   Tests only, no runtime change.
+- **Provenance DOT paging and caused_by on evidence and finding payloads (#597).**
+  `continuum provenance --dot --limit N --offset M` now pages DOT output the same
+  display-only way as the text listing (edges appear only when both endpoints are
+  on the page; invalid bounds are refused like the text path), and `to_dot` gained
+  matching keyword-only `limit`/`offset` parameters with unchanged default output.
+  `EVIDENCE_ADDED` and `FINDING_ADDED` payloads now carry `caused_by` under the same
+  32-id, 1-128-char caps and unknown-id refusal as decisions and actions, via new
+  `EvidencePayload` and `FindingPayload` models and writer validation on every
+  storage backend. Covered by `tests/test_provenance_paging.py` and
+  `tests/test_provenance_caused_by.py`.
 - **Coverage for the lease coordinator's naive timestamps, URL resolution, and
   SQLite close (#2137).**
   `tests/test_lease.py` pins `_to_epoch`'s naive-datetime-as-UTC fallback (so naive
