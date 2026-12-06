@@ -9,6 +9,7 @@ distinct verdict, and pin the exit-code contract that falls out of them.
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,17 @@ from continuum.cli.exitcodes import ExitCode
 from continuum.clienthooks import _join_command
 from continuum.mcp.authz import POLICY_ENV_VAR_ALIAS, UNKNOWN_CALLER
 from continuum.mcp.install import HOST_PROFILES, SERVER_NAME, host_shape
+
+#: A venv exposes its console scripts on PATH only while it is activated. A run
+#: that calls the interpreter by path (a worktree, or CI without the activate
+#: step) has them installed but unreachable, so a hook naming the bare command
+#: cannot resolve and the doctor correctly calls the surface stale. That is a
+#: fact about the environment rather than a defect, so such a case skips with a
+#: reason instead of failing.
+requires_activated_venv = pytest.mark.skipif(
+    shutil.which("continuum") is None,
+    reason="the 'continuum' script is not on PATH; activate the venv that installed it",
+)
 
 
 def doctor_exit_code(report: diagnose.DoctorReport) -> int:
@@ -58,11 +70,27 @@ def write_mcp(path: Path, *, command: str, clients: str | None) -> Path:
 
 
 def live_command() -> str:
+    """The installed console script, found the way ``mcp install`` finds it.
+
+    ``shutil.which`` only sees the script when the virtualenv that installed it
+    is activated. A run that calls the interpreter by path instead (a worktree,
+    or CI without the activate step) leaves the script installed and
+    unreachable, which is a fact about the environment rather than a defect, so
+    fall back to the sibling of the running interpreter. Skip only when neither
+    location has it, which is the state ``pip install -e '.[dev]'`` fixes.
+    """
+    import os
     import shutil
+    import sys
 
     found = shutil.which("continuum-mcp")
-    assert found, "the continuum-mcp console script must be on PATH for this test"
-    return found
+    if found:
+        return found
+    name = "continuum-mcp.exe" if os.name == "nt" else "continuum-mcp"
+    sibling = Path(sys.executable).parent / name
+    if sibling.exists():
+        return str(sibling)
+    pytest.skip("no installed continuum-mcp console script (pip install -e '.[dev]' provides one)")
 
 
 def scan(env: tuple[Path, Path], **kwargs: object) -> diagnose.DoctorReport:
@@ -307,6 +335,7 @@ def test_every_known_host_and_client_is_covered(env: tuple[Path, Path]) -> None:
         assert ide_for(report, client, "hooks").ide == client
 
 
+@requires_activated_venv
 def test_hook_client_wired_and_current(env: tuple[Path, Path]) -> None:
     """Hook wiring is reported on its own surface, not folded into mcp."""
 

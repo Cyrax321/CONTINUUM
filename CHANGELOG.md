@@ -509,6 +509,24 @@ Test counts: ~5450 collected on a minimal env.
   reader for the argument instead of two possible sources, and drops the last
   uncovered line in the command. No behaviour change: a file that carries a
   `plan_id` still records under the id given on the command line.
+- **Windows runs stop reporting environment gaps as test failures.**
+  Three Windows-only conditions were being read as defects. A suite run that
+  calls the interpreter by path never puts the venv's `Scripts` directory on
+  `PATH`, so `tests/test_agents_cli.py` and `tests/test_agents_doctor.py`
+  asserted that `continuum-mcp` was missing while it sat next to the
+  interpreter; both now resolve the script the way `mcp install` does, a
+  `shutil.which` lookup followed by the interpreter's sibling, which is already
+  the shape `tests/test_mcp_entrypoint.py` uses. A bare `continuum observe`
+  hook cannot resolve without an activated venv, so that one case skips with a
+  reason. `tests/test_mcp_doctor.py` skips the venv-symlink case when the OS
+  refuses to create a symlink (`WinError 1314` needs Developer Mode or an
+  administrator).   `tests/test_mcp_install.py` skips the spawned entry point only when a
+  relative `PYTHONPATH` resolves this tree from the repo root but not from the
+  child's cwd, which is the worktree case and still tests this tree's code. When
+  the install does not use this tree from the root either, it fails with that
+  diagnosis instead, so a misdirected or stale install cannot hide behind a
+  skip. `tests/test_mcp_recovery_tools.py` is also reformatted, which
+  `ruff format --check` had been failing on `main`.
 - **The StateExtractor seam can carry the trust watermark its base folded
   with (#2039).** `#1933` seeded the watermark for the two shipped resume
   paths, but the exported extraction seam laundered the same way with no way

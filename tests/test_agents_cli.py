@@ -167,11 +167,27 @@ def test_agents_rejects_an_unknown_target(isolated: Path) -> None:
 
 
 def live_command() -> str:
+    """The installed console script, found the way ``mcp install`` finds it.
+
+    ``shutil.which`` only sees the script when the virtualenv that installed it
+    is activated. A run that calls the interpreter by path instead (a worktree,
+    or CI without the activate step) leaves the script installed and
+    unreachable, which is a fact about the environment rather than a defect, so
+    fall back to the sibling of the running interpreter. Skip only when neither
+    location has it, which is the state ``pip install -e '.[dev]'`` fixes.
+    """
+    import os
     import shutil
+    import sys
 
     found = shutil.which("continuum-mcp")
-    assert found, "the continuum-mcp console script must be on PATH for this test"
-    return found
+    if found:
+        return found
+    name = "continuum-mcp.exe" if os.name == "nt" else "continuum-mcp"
+    sibling = Path(sys.executable).parent / name
+    if sibling.exists():
+        return str(sibling)
+    pytest.skip("no installed continuum-mcp console script (pip install -e '.[dev]' provides one)")
 
 
 def test_doctor_is_ok_when_nothing_is_broken(isolated: Path, fake_home: Path) -> None:
