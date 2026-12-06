@@ -58,7 +58,50 @@ def _mean_rate(results: Any, key: str) -> Any:
     return round(sum(values) / len(values), 3)
 
 
-def _bench_table_lines(horizon_report: Any, fault_report: Any | None = None) -> list[str]:
+def _token_cost_table_lines(results: Any, total: int = 100) -> list[str]:
+    """Aggregate four-strategy cost results into a markdown table (issue #297).
+
+    Means are taken across the scenarios each strategy ran on, in the fixed
+    ``FOUR_STRATEGIES`` order, so the published table is deterministic for a
+    given ``total``: every field comes from the harness measurements (bytes
+    persisted and read, revalidation calls, resume and replay token
+    estimates), never from constants here.
+    """
+    from continuum.benchmark import FOUR_STRATEGIES
+
+    by_method: dict[str, list[Any]] = {}
+    for result in results:
+        by_method.setdefault(result.method, []).append(result)
+
+    def mean(method: str, field: str) -> float:
+        values = [getattr(r, field) for r in by_method.get(method, [])]
+        return round(sum(values) / len(values), 1) if values else 0.0
+
+    lines = [
+        f"Token/storage cost by strategy (issue #297, total={total} documents, mean across scenarios):",
+        "",
+        "| Strategy | checkpoint_bytes_written | bytes_read_at_resume | "
+        "revalidation_calls | resume_tokens | replay_tokens_to_productive | "
+        "duplicate_side_effects |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for method in FOUR_STRATEGIES:
+        lines.append(
+            f"| {method} | {mean(method, 'checkpoint_bytes_written'):.0f} "
+            f"| {mean(method, 'bytes_read_at_resume'):.0f} "
+            f"| {mean(method, 'revalidation_calls'):.1f} "
+            f"| {mean(method, 'resume_tokens'):.0f} "
+            f"| {mean(method, 'replay_tokens_to_productive'):.0f} "
+            f"| {mean(method, 'duplicate_side_effects'):.1f} |"
+        )
+    return lines
+
+
+def _bench_table_lines(
+    horizon_report: Any,
+    fault_report: Any | None = None,
+    token_cost_lines: list[str] | None = None,
+) -> list[str]:
     """Build the bench table body from real runner numbers (no invented numbers)."""
     # Build table from real numbers
     h_summary = horizon_report.summary()
@@ -137,6 +180,9 @@ def _bench_table_lines(horizon_report: Any, fault_report: Any | None = None) -> 
             f"detection {_mean_rate(fault_report.results, 'detection_rate')}, "
             f"unsafe {_mean_rate(fault_report.results, 'unsafe_resume_rate')}"
         )
+    if token_cost_lines:
+        lines.append("")
+        lines.extend(token_cost_lines)
     return lines
 
 
@@ -155,7 +201,11 @@ def _swap_bench_section(path: Path, heading: str, body: list[str]) -> bool:
     return True
 
 
-def _regenerate_readme_bench(horizon_report: Any, fault_report: Any | None = None) -> None:
+def _regenerate_readme_bench(
+    horizon_report: Any,
+    fault_report: Any | None = None,
+    token_cost_lines: list[str] | None = None,
+) -> None:
     """Regenerate README bench section from real runner numbers (no invented numbers).
 
     Looks for markers <!-- BENCH:START --> and <!-- BENCH:END --> in README.md
@@ -170,18 +220,22 @@ def _regenerate_readme_bench(horizon_report: Any, fault_report: Any | None = Non
     if "<!-- BENCH:START -->" not in text or "<!-- BENCH:END -->" not in text:
         # Require markers in README.md instead of appending duplicate sections (issue #776)
         return
-    body = _bench_table_lines(horizon_report, fault_report)
+    body = _bench_table_lines(horizon_report, fault_report, token_cost_lines)
     _swap_bench_section(
         readme, "### Horizon-scale benchmark (real runs, no invented numbers)", body
     )
 
 
-def _regenerate_bench_md(horizon_report: Any, fault_report: Any | None = None) -> None:
+def _regenerate_bench_md(
+    horizon_report: Any,
+    fault_report: Any | None = None,
+    token_cost_lines: list[str] | None = None,
+) -> None:
     """Refresh the latest-results block in references/bench.md (nightly publish)."""
     bench_md = Path(__file__).resolve().parent.parent / "references" / "bench.md"
     if not bench_md.exists():
         return
-    body = _bench_table_lines(horizon_report, fault_report)
+    body = _bench_table_lines(horizon_report, fault_report, token_cost_lines)
     _swap_bench_section(
         bench_md, "### Latest nightly results (real runs, no invented numbers)", body
     )
@@ -376,13 +430,29 @@ def main() -> None:
         )
         print(f"horizon json: {horizon_json}")
         print(f"horizon md:   {horizon_md}")
+        # Token/storage cost table (issue #297): measured with the same
+        # harness and total as the continuum byte-count bench above. Guarded
+        # like the other suites so a cost-table failure never blocks publish.
+        token_cost_lines: list[str] | None = None
+        try:
+            from continuum.benchmark import run_four_strategies_benchmark
+
+            token_results = run_four_strategies_benchmark(total=100)
+            token_cost_lines = _token_cost_table_lines(token_results, total=100)
+            print("token-cost: four-strategy cost table measured")
+        except Exception as exc:  # noqa: BLE001 - don't let cost table break publish
+            print(f"token-cost table failed: {exc}")
         # Regenerate README bench section from real numbers (no invented numbers)
         _regenerate_readme_bench(
-            horizon_report, fault_report if "fault_report" in locals() else None
+            horizon_report,
+            fault_report if "fault_report" in locals() else None,
+            token_cost_lines,
         )
         if args.publish:
             _regenerate_bench_md(
-                horizon_report, fault_report if "fault_report" in locals() else None
+                horizon_report,
+                fault_report if "fault_report" in locals() else None,
+                token_cost_lines,
             )
     except Exception as exc:  # noqa: BLE001 - don't let horizon break phase6
         print(f"horizon benchmark failed: {exc}")

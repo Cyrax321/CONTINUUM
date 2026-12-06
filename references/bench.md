@@ -36,6 +36,11 @@ Remaining Phase 12 goals (see STATUS.md):
 - `replay`           - full transcript replay from scratch (the waste case)
 - `naive_checkpoint` - resume from the saved progress count, no validation
 
+The four-strategy durability-cost comparison (issue #297) runs the same five
+scenarios through `raw_conversation_dump`, `langgraph_full_state_snapshot`,
+`continuum_semantic_checkpoint`, and `semantic_plus_compaction` (see
+"Token and storage cost of durability" below).
+
 ### Metrics
 
 | Metric                       | Definition                                     |
@@ -46,12 +51,18 @@ Remaining Phase 12 goals (see STATUS.md):
 | context_tokens               | Size of the briefing the agent needs to resume |
 | compression_ratio            | full log tokens / resume briefing tokens       |
 | elapsed_seconds              | Time to run the (scenario, method) measurement |
+| checkpoint_bytes_written     | Bytes persisted for the checkpoint or snapshot |
+| bytes_read_at_resume         | Bytes read back at recovery time               |
+| revalidation_calls           | Environment revalidation calls made at resume  |
+| resume_tokens                | Estimated tokens the resumed agent needs first |
+| replay_tokens_to_productive  | Estimated tokens replayed before productive work |
 
-The harness currently emits the six metrics above. The original Phase 12 issue
-(#9) asked for a broader measurement contract; coverage is partial. Remaining
-measurements such as recovery correctness, recovery latency, validation
-accuracy, and cost are tracked under the remaining Phase 12 goals and are not
-yet emitted by the harness.
+The core `continuum benchmark` harness emits the first six metrics. The
+four-strategy harness additionally emits the byte and token cost fields
+(issue #297). The original Phase 12 issue (#9) asked for a broader measurement
+contract; coverage is still partial. Remaining measurements such as recovery
+latency and validation accuracy are tracked under the remaining Phase 12
+goals and are not yet emitted by either harness as published series.
 
 ### Target scenario suite (remaining not yet implemented)
 
@@ -97,6 +108,53 @@ everything (wasteful but ends correct). Naive checkpoint is efficient but blind.
 Full-replay waste also scales with crash timing: `early_crash` replays the least
 and `partial_completion` the most, while continuum stays at zero duplicate work
 in every scenario.
+
+### Token and storage cost of durability (issue #297)
+
+Methodology: `run_four_strategies_benchmark(total=N)` runs the same five
+scenarios (process crash, dataset change, unknown side effect, partial
+completion, early crash) through four strategies on identical inputs, then
+averages each cost field across scenarios. Byte counts are real persisted
+artifact sizes (canonical checkpoint JSON, snapshot JSON, or summed event
+payload bytes). Token counts are estimates from the deterministic
+`estimate_tokens` heuristic (`len(text) // 4`, no vendor tokenizer), the same
+heuristic the context budget uses, so the numbers are stable across runs and
+machines. `revalidation_calls` counts environment revalidation passes made
+during resume. Duplicate side effects are counted from the effects log the
+harness writes outside the agent. Reproduce with
+`python -c "from continuum.benchmark import run_four_strategies_benchmark; print(run_four_strategies_benchmark(total=100))"`.
+The nightly publish (`benchmarks/run.py --publish`, bench-nightly workflow)
+regenerates this table inside the "Latest nightly results" block below;
+the snapshot committed here was measured at total=100 on 2026-12-05.
+
+| Strategy | checkpoint_bytes_written | bytes_read_at_resume | revalidation_calls | resume_tokens | replay_tokens_to_productive | duplicate_side_effects |
+| --- | --- | --- | --- | --- | --- | --- |
+| raw_conversation_dump | 0 | 2521 | 0.0 | 1544 | 1544 | 1.0 |
+| langgraph_full_state_snapshot | 1088 | 1088 | 0.0 | 637 | 637 | 0.2 |
+| continuum_semantic_checkpoint | 2244 | 2466 | 1.0 | 148 | 148 | 0.0 |
+| semantic_plus_compaction | 2244 | 2525 | 1.0 | 148 | 148 | 0.0 |
+
+Reading the crossover (same harness at total=50 and total=200): the semantic
+checkpoint stays flat at about 2.25 KB written while the run grows fourfold,
+because the checkpoint body records validated state and progress, not the
+event stream. Raw dump resume tokens grow with the run (1,035 at total=50,
+1,544 at total=100, 2,587 at total=200) and it repeats the interrupted side
+effect in every scenario (mean 1.0). The full-state snapshot writes the
+fewest bytes at small totals (703 bytes at total=50) but its resume tokens
+grow with the run (382, 637, then 1,149) and it never revalidates, so it
+misses the dataset change and duplicates the interrupted side effect in the
+unknown-side-effect scenario (mean 0.2). The semantic strategies pay one
+revalidation call and the largest single write, then resume on a flat
+~148 estimated tokens with zero duplicate side effects at every total.
+Compaction does not change resume tokens; it shrinks the live log the next
+snapshot or replay must read (full-log tokens 1,063 down to 324 at total=50,
+2,138 down to 923 at total=200). Writing cost and resume cost therefore
+cross over in opposite directions: snapshot-cheap strategies are expensive
+to resume from and blind to staleness, while the semantic checkpoint is
+expensive to write once and cheap and safe to resume from repeatedly.
+Caveat: harness payloads are small synthetic documents. The crossover shape
+(flat semantic resume cost, linear replay cost) is the claim; absolute byte
+counts scale with real payload sizes and should be re-measured per workload.
 
 <!-- BENCH:START -->
 ### Latest nightly results (real runs, no invented numbers)
