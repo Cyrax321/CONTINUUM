@@ -11,11 +11,21 @@ Properties tested:
 from __future__ import annotations
 
 import hashlib
+from datetime import UTC, datetime, timedelta
+
+import pytest
 
 from continuum.checkpoint import CheckpointManager
 from continuum.events import EventLog, EventType
-from continuum.models import ConstraintPinned, ConstraintRetracted, Run
-from continuum.state.semantic import project, project_incremental
+from continuum.models import ConstraintPin, ConstraintPinned, ConstraintRetracted, Run
+from continuum.state.semantic import (
+    SemanticState,
+    _pin_marker,
+    _pin_marker_for_id,
+    constraint_pins_payload,
+    project,
+    project_incremental,
+)
 from continuum.storage import SQLiteStorage
 
 
@@ -272,3 +282,80 @@ def test_incremental_with_unmatched_preserves_notes() -> None:
     assert "a" in full.pins
     # full equals direct project
     assert full == project("run_1", events)
+
+
+# --- pin markers and grace deadlines (issue #2120) -------------------------- #
+
+
+def _state_pinned_at(pinned_at: datetime) -> SemanticState:
+    """A projected state whose single pin carries an explicit pinned_at."""
+    log = _started(EventLog())
+    sha256 = _digest("hello")
+    log.append(
+        "run_1",
+        EventType.CONSTRAINT_PINNED,
+        ConstraintPinned(constraint_id="c1", sha256=sha256).model_dump(),
+    )
+    state = project("run_1", log.events("run_1"))
+    pin = ConstraintPin(constraint_id="c1", sha256=sha256, pinned_at=pinned_at)
+    return state.model_copy(update={"pins": {"c1": pin}})
+
+
+def test_pin_marker_for_id_matches_pin_marker_for_the_same_pin() -> None:
+    sha256 = _digest("constraint-a text")
+    pin = ConstraintPin(
+        constraint_id="constraint-a",
+        sha256=sha256,
+        pinned_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+
+    assert _pin_marker_for_id("constraint-a", sha256) == _pin_marker(pin)
+    assert _pin_marker_for_id("constraint-a", sha256) == f"[pin:constraint-a:{sha256[:8]}]"
+
+
+def test_constraint_pins_payload_computes_the_grace_deadline() -> None:
+    pinned_at = datetime(2026, 1, 1, 12, 0, 0, tzinfo=UTC)
+    state = _state_pinned_at(pinned_at)
+
+    block = constraint_pins_payload(
+        state,
+        "",
+        grace_seconds=3600,
+        now=pinned_at + timedelta(minutes=30),
+    )
+
+    assert block["pins"]["c1"]["pinned_at"] == "2026-01-01T12:00:00+00:00"
+    assert block["pins"]["c1"]["grace_deadline"] == "2026-01-01T13:00:00+00:00"
+    assert block["pins"]["c1"]["past_grace"] is False
+
+
+def test_constraint_pins_payload_grace_deadline_is_none_when_addition_overflows() -> None:
+    # pinned_at + grace_seconds overflows datetime.max; the broad fallback in
+    # constraint_pins_payload turns that into no deadline rather than a raise.
+    pinned_at = datetime(9999, 12, 31, 23, 59, 0, tzinfo=UTC)
+    state = _state_pinned_at(pinned_at)
+
+    block = constraint_pins_payload(
+        state,
+        "",
+        grace_seconds=3600,
+        now=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+
+    assert block["pins"]["c1"]["pinned_at"] == "9999-12-31T23:59:00+00:00"
+    assert block["pins"]["c1"]["grace_deadline"] is None
+
+
+def test_constraint_pins_payload_naive_pinned_at_currently_raises_in_the_age_check() -> None:
+    # Pins current behaviour (issue #2120): a naive pinned_at does not reach
+    # the grace-deadline fallback above, because account_pins_in_context
+    # subtracts it from an aware now first and raises TypeError there.
+    state = _state_pinned_at(datetime(2026, 1, 1, 12, 0, 0))
+
+    with pytest.raises(TypeError, match="can't subtract offset-naive and offset-aware datetimes"):
+        constraint_pins_payload(
+            state,
+            "",
+            grace_seconds=3600,
+            now=datetime(2026, 1, 1, 12, 30, 0, tzinfo=UTC),
+        )

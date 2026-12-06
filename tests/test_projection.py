@@ -4,8 +4,8 @@ import pytest
 from pydantic import ValidationError
 
 from continuum.events import EventLog, EventType
-from continuum.models import ApprovalStatus, Origin, StateStatus
-from continuum.state.semantic import ProjectionError, project, project_incremental
+from continuum.models import ApprovalStatus, Origin, PlanStepStatus, StateStatus
+from continuum.state.semantic import ProjectionError, _condense, project, project_incremental
 from continuum.state.versioning import state_fingerprint
 
 
@@ -393,3 +393,192 @@ def test_degraded_folds_content_address_like_their_prefix() -> None:
 
     assert state_fingerprint(degraded) == state_fingerprint(prefix)
     assert degraded.status is not prefix.status
+
+
+# --- PLAN_UPSERT refusals (issue #2120) ------------------------------------- #
+
+
+def _plan_log(payload: dict[str, object]) -> tuple[EventLog, str]:
+    log = started(EventLog())
+    event = log.append("run_1", EventType.PLAN_UPSERT, payload)
+    return log, event.event_id
+
+
+@pytest.mark.parametrize(
+    ("payload", "message"),
+    [
+        (
+            {"plan_id": "plan_1", "units": {"id": "step_1", "title": "one"}},
+            "PLAN_UPSERT units must be a list",
+        ),
+        (
+            {"plan_id": "plan_1", "units": "step_1"},
+            "PLAN_UPSERT units must be a list",
+        ),
+        (
+            {"plan_id": "plan_1", "units": ["step_1"]},
+            "PLAN_UPSERT unit must be an object",
+        ),
+        (
+            {"plan_id": "plan_1", "units": [{"id": "", "title": "one"}]},
+            "PLAN_UPSERT unit id must be non-empty",
+        ),
+        (
+            {"plan_id": "plan_1", "units": [{"id": "  ", "title": "one"}]},
+            "PLAN_UPSERT unit id must be non-empty",
+        ),
+        (
+            {
+                "plan_id": "plan_1",
+                "units": [
+                    {"id": "step_1", "title": "one"},
+                    {"id": "step_1", "title": "again"},
+                ],
+            },
+            "duplicate unit id 'step_1' in same PLAN_UPSERT",
+        ),
+        (
+            {"plan_id": "plan_1", "units": [{"id": "step_1", "title": 7}]},
+            "unit 'step_1' title must be a string",
+        ),
+        (
+            {
+                "plan_id": "plan_1",
+                "units": [{"id": "step_1", "title": "one", "status": "bogus"}],
+            },
+            "unit 'step_1' status must be one of ['blocked', 'done', 'pending', 'working']",
+        ),
+        (
+            {
+                "plan_id": "plan_1",
+                "units": [{"id": "step_1", "title": "one", "depends_on": "step_0"}],
+            },
+            "unit 'step_1' depends_on must be a list",
+        ),
+    ],
+)
+def test_plan_upsert_refuses_malformed_units(payload: dict[str, object], message: str) -> None:
+    log, event_id = _plan_log(payload)
+
+    with pytest.raises(ProjectionError) as excinfo:
+        project("run_1", log.events("run_1"))
+
+    assert str(excinfo.value) == f"event {event_id}: {message}"
+
+
+def test_plan_upsert_maps_statuses_and_passes_depends_on_through() -> None:
+    log, _ = _plan_log(
+        {
+            "plan_id": "plan_1",
+            "units": [
+                {"id": "step_c", "title": "third", "status": "done"},
+                {"id": "step_a", "title": "first", "status": "pending", "depends_on": []},
+                {"id": "step_b", "title": "second", "status": "working", "depends_on": ["step_a"]},
+            ],
+        }
+    )
+    log.append(
+        "run_1",
+        EventType.PLAN_UPSERT,
+        {
+            "plan_id": "plan_1",
+            "units": [
+                {"id": "step_d", "title": "fourth", "status": "blocked", "depends_on": ["step_b"]},
+                {"id": "step_e", "title": "fifth"},
+            ],
+        },
+    )
+
+    state = project("run_1", log.events("run_1"))
+
+    # Sorted by step_id, not by insertion order; a missing status defaults to
+    # pending and a missing depends_on defaults to an empty list.
+    assert [(step.step_id, step.status) for step in state.plan] == [
+        ("step_a", PlanStepStatus.PENDING),
+        ("step_b", PlanStepStatus.IN_PROGRESS),
+        ("step_c", PlanStepStatus.COMPLETED),
+        ("step_d", PlanStepStatus.BLOCKED),
+        ("step_e", PlanStepStatus.PENDING),
+    ]
+    assert [step.description for step in state.plan] == [
+        "first",
+        "second",
+        "third",
+        "fourth",
+        "fifth",
+    ]
+    assert [step.depends_on for step in state.plan] == [[], ["step_a"], [], ["step_b"], []]
+
+
+# --- trajectory report dedupe (issue #2120) --------------------------------- #
+
+
+def _trajectory_payload(report_id: str, window_start: int, window_end: int) -> dict[str, object]:
+    return {
+        "report_id": report_id,
+        "window_start": window_start,
+        "window_end": window_end,
+        "compaction_seq": window_end,
+        "attempts": 1,
+        "scar_rate": 0.0,
+    }
+
+
+def test_trajectory_report_drops_duplicate_report_id_and_window_end() -> None:
+    log = started(EventLog())
+    log.append("run_1", EventType.TRAJECTORY_REPORT, _trajectory_payload("r1", 0, 10))
+    # Same report_id as the folded report, different window: dropped.
+    log.append("run_1", EventType.TRAJECTORY_REPORT, _trajectory_payload("r1", 0, 20))
+    # Different report_id but the same window_end as the folded report: dropped.
+    log.append("run_1", EventType.TRAJECTORY_REPORT, _trajectory_payload("r2", 0, 10))
+    # A distinct report is kept.
+    log.append("run_1", EventType.TRAJECTORY_REPORT, _trajectory_payload("r3", 10, 30))
+
+    state = project("run_1", log.events("run_1"))
+
+    assert [(report.report_id, report.window_end) for report in state.trajectory_reports] == [
+        ("r1", 10),
+        ("r3", 30),
+    ]
+
+
+def test_trajectory_reports_stay_sorted_by_window_end() -> None:
+    log = started(EventLog())
+    for report_id, window_end in (("r3", 30), ("r1", 10), ("r2", 20)):
+        log.append(
+            "run_1",
+            EventType.TRAJECTORY_REPORT,
+            _trajectory_payload(report_id, 0, window_end),
+        )
+
+    state = project("run_1", log.events("run_1"))
+
+    assert [(report.report_id, report.window_end) for report in state.trajectory_reports] == [
+        ("r1", 10),
+        ("r2", 20),
+        ("r3", 30),
+    ]
+
+
+# --- project_incremental mode guard and _condense fallback (issue #2120) ---- #
+
+
+def test_project_incremental_rejects_an_unknown_on_unprojectable_mode() -> None:
+    log = started(EventLog())
+    events = log.events("run_1")
+
+    with pytest.raises(ValueError) as excinfo:
+        project_incremental("run_1", events, on_unprojectable="sometimes")  # type: ignore[arg-type]
+
+    assert str(excinfo.value) == "on_unprojectable must be 'raise' or 'degrade', got 'sometimes'"
+
+    for mode in ("raise", "degrade"):
+        state, report = project_incremental("run_1", events, on_unprojectable=mode)
+        assert state.goal.description == "Analyze 100 documents"
+        assert report.consumed == 1
+        assert report.applied == 1
+
+
+@pytest.mark.parametrize("reason", ["", "   ", "\n\t \n"])
+def test_condense_falls_back_when_a_failure_reason_has_no_usable_line(reason: str) -> None:
+    assert _condense(reason) == "unknown projection failure"

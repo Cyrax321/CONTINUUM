@@ -18,6 +18,16 @@ Test counts: ~5100 collected on a minimal env.
   in `docs/diagrams/architecture.md`, `docs/architecture.html`, and
   `docs/index.html`. Two Python 3.14 expectation updates: `Optional[str]`
   rendering and the TypeError wording.
+- **Coverage for PLAN_UPSERT refusals, trajectory-report dedupe, and pin guards
+  (#2120).**
+  `tests/test_projection.py` asserts each of `plan_upsert`'s seven malformed-unit
+  `ProjectionError` messages exactly, the status mapping and `depends_on`
+  pass-through for a well-formed upsert, both `trajectory_report` dedupe arms
+  plus window-end sorting, `project_incremental`'s unknown-mode `ValueError`,
+  and `_condense`'s empty-reason fallback. `tests/test_projection_pins.py`
+  covers `_pin_marker_for_id`, the exact `grace_deadline` computation and its
+  overflow fallback to `None`, and pins the current naive-`pinned_at` raise.
+  Tests only, no runtime change.
 - **Coverage for the lease coordinator's naive timestamps, URL resolution, and
   SQLite close (#2137).**
   `tests/test_lease.py` pins `_to_epoch`'s naive-datetime-as-UTC fallback (so naive
