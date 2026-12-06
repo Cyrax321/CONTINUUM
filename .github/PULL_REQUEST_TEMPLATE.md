@@ -45,7 +45,7 @@ Mention any configuration or environment details relevant to reproducing the run
 
 <!-- Reviewers will check these during review. Confirm them before requesting review. -->
 
-Tests added or updated for the changed behaviour. Documentation updated where the change affects user-facing behaviour. CI passes on the latest commit. Security-relevant changes state known limitations explicitly in this description.
+Tests added or updated for the changed behaviour. Documentation updated where the change affects user-facing behaviour. CI passes on the latest commit. Security-relevant changes state known limitations explicitly in this description. CHANGELOG.md untouched; changelog fragment added under `changelog.d/` instead (or state why not).
 
 ## Additional context
 

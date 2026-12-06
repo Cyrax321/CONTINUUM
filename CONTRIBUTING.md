@@ -378,7 +378,11 @@ citation file a release behind.
 1. Create a feature branch: `git checkout -b feat/my-feature`
 2. Write tests for your change.
 3. Run `pytest` and `ruff check` and `mypy` - all must pass.
-4. Update `CHANGELOG.md` under the `Unreleased` section.
+4. Add a changelog fragment at `changelog.d/<issue-number>.md` (one bullet
+   in the style of recent `CHANGELOG.md` entries). Do not edit
+   `CHANGELOG.md` itself: a shared insert point there conflicts on every
+   multi-PR batch, while fragments merge cleanly and are assembled into
+   `CHANGELOG.md` at release time.
 5. Open a PR against `main`.
 
 ---
