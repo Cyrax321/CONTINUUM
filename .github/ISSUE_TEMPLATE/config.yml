@@ -3,3 +3,6 @@ contact_links:
   - name: Report a security vulnerability
     url: https://github.com/Cyrax321/CONTINUUM/blob/main/SECURITY.md
     about: Do not open a public issue. See SECURITY.md for private disclosure.
+  - name: Questions and community discussion
+    url: https://github.com/Under-Research-Labs/CONTINUUM/discussions
+    about: Ask questions, share what you built, or find a task buddy. Bugs and scoped tasks belong on the issue tracker.

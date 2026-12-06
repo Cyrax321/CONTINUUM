@@ -71,6 +71,14 @@ Test counts: ~5100 collected on a minimal env.
   out-of-band verification rule, and submission steps. The top-level README gains a
   "Benchmark your framework" section pointing at it. Tests pin the versioned envelope
   in both suites and that the two emitters agree on the version.
+- **Contributor funnel: weekly good-first-issue generation.**
+  `scripts/gen_good_first_issues.py` groups coverage gaps by function and drafts
+  tests-only good-first issues in the house format, deduped against open issue titles;
+  the weekly `contributor-funnel` workflow runs it in dry-run mode and uploads the
+  drafts for maintainer review. `docs/contributor-outreach.md` is the operating
+  playbook (supply, discovery, conversion loops). CONTRIBUTING gains claim expiry
+  (7 days) and a 48-hour first-feedback target; issue template and README link
+  GitHub Discussions. Tests pin grouping, dedupe, and draft contents.
 - **Coverage for the lease coordinator's naive timestamps, URL resolution, and
   SQLite close (#2137).**
   `tests/test_lease.py` pins `_to_epoch`'s naive-datetime-as-UTC fallback (so naive

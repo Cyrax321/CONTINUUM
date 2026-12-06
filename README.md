@@ -633,6 +633,8 @@ This project is open source under Apache 2.0 and deliberately built to be extend
 
 Open an issue before submitting large PRs. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full contribution guide, including the [Code of Conduct](CODE_OF_CONDUCT.md) and the [Security policy](SECURITY.md).
 
+Questions, ideas, and show-and-tell live in [GitHub Discussions](https://github.com/Under-Research-Labs/CONTINUUM/discussions). Maintainers grow the contributor pipeline weekly (fresh scoped issues generated from coverage gaps): see the [contributor outreach playbook](docs/contributor-outreach.md).
+
 ### Contributors
 
 <a href="https://github.com/Cyrax321/CONTINUUM/graphs/contributors">

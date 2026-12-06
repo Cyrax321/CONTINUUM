@@ -1,0 +1,63 @@
+name: Contributor funnel (weekly good-first-issue drafts)
+
+# Accumulative pipeline: every Monday this runs the full suite with
+# coverage, generates good-first-issue drafts from the missing lines with
+# scripts/gen_good_first_issues.py, and uploads them as an artifact.
+# Nothing is filed automatically: a maintainer reviews the artifact and
+# re-runs the generator with --create. Dedupe against open issue titles
+# is built into the generator, so weekly runs never duplicate.
+
+on:
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  drafts:
+    name: Generate good-first-issue drafts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dev dependencies
+        run: pip install -e ".[dev]"
+      - name: Full suite with coverage
+        run: >
+          python -m pytest -p no:cacheprovider
+          --cov=src/continuum --cov-report=json:coverage.json -q
+      - name: Generate drafts (dry run)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: >
+          python scripts/gen_good_first_issues.py
+          --coverage coverage.json
+          --repo ${{ github.repository }}
+          --limit 15
+          --out good_first_issue_drafts.md
+      - name: Funnel snapshot
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "## Contributor funnel snapshot"
+            echo
+            echo "Open good first issues:"
+            gh issue list --repo ${{ github.repository }} --state open \
+              --label "good first issue" --limit 300 --json number --jq length
+            echo
+            echo "Open help wanted issues:"
+            gh issue list --repo ${{ github.repository }} --state open \
+              --label "help wanted" --limit 300 --json number --jq length
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: good-first-issue-drafts
+          path: good_first_issue_drafts.md
+          if-no-files-found: warn

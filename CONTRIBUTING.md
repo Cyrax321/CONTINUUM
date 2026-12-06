@@ -92,7 +92,13 @@ A first PR is expected to:
   a useful contribution, not a failure.
 
 Comment `I would like to work on this` on the issue you pick, so two people do
-not fix the same thing, and open a draft PR early.
+not fix the same thing, and open a draft PR early. A claim with no update for
+7 days is released with a maintainer comment, so the issue can be picked up
+by someone else; reclaiming later is fine.
+
+First feedback on a first-time PR lands within 48 hours. If you are past
+that with no response, comment on your PR to nudge, or ask in
+[GitHub Discussions](https://github.com/Under-Research-Labs/CONTINUUM/discussions).
 
 ---
 
@@ -103,6 +109,7 @@ not fix the same thing, and open a draft PR early.
 | `good first issue` | A scoped task verified against `main`. The place to start. |
 | `help wanted` | The maintainers want outside help on this issue. |
 | `hacktoberfest` | Eligible for Hacktoberfest. Filter the tracker by this label in October. |
+| `hacktoberfest-accepted` | Maintainer-accepted for Hacktoberfest; applied to every open `good first issue` and `help wanted` issue. |
 | `documentation` | Docs work. Also applied to PRs that touch `docs/` or any `*.md` file. |
 | `tests` | Test suite work. Also applied to PRs that touch `tests/`. |
 | `bug` | Something is broken and needs fixing. |
