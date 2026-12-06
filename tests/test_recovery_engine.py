@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
@@ -8,10 +9,12 @@ import pytest
 
 from continuum.actions import ActionLedger, ProbeReconciler, Resolution, reconcile_pending
 from continuum.actions.authority import record_authority_consumed
+from continuum.budgets import BudgetConfigError, load_budgets
 from continuum.checkpoint import CheckpointManager
 from continuum.environment import CallableProvider, StaticProvider, capture
 from continuum.events import EventType
 from continuum.models import (
+    Component,
     Origin,
     RecoveryMode,
     RecoverySafety,
@@ -22,6 +25,7 @@ from continuum.models import (
 from continuum.recovery import (
     SEVERITY,
     MemoryLedgerBackend,
+    RecoveryDecision,
     RecoveryEngine,
     RecoveryLedger,
     RepairKind,
@@ -1100,3 +1104,381 @@ def test_engine_and_adapter_forward_action_type(store: SQLiteStorage) -> None:
         )
         is False
     )
+
+
+# --- confirmation skip, scope defaults, budget autoload, ledger guards (#2122) --- #
+#
+# The registry-digest reconciliation arm of the confirmation scan is owned by
+# #1967 and deliberately not pinned here.
+
+
+def _seed_self_certified_confirm(
+    store: SQLiteStorage, payload: dict[str, object], source: Origin
+) -> None:
+    store.create_run(Run(run_id="r1", goal="do X"))
+    store.append_event("r1", EventType.RUN_STARTED, {"goal": "do X"}, source=Origin.EXTERNAL_AGENT)
+    store.append_event(
+        "r1", EventType.TASK_UPDATED, {"completed": 1, "failed": 0}, source=Origin.EXTERNAL_AGENT
+    )
+    store.append_event("r1", EventType.REVIEW_CONFIRMED, payload, source=source)
+
+
+def _status_of(decision: RecoveryDecision, component: Component) -> StateStatus:
+    entry = next(e for e in decision.validation.report.statuses if e.component is component)
+    return entry.status
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        Origin.EXTERNAL_AGENT,
+        Origin.DETERMINISTIC,
+        Origin.LLM,
+        Origin.IMPORTED,
+        Origin.EXTERNAL_MONITOR,
+    ],
+)
+def test_non_human_review_confirmed_clears_nothing(store: SQLiteStorage, source: Origin) -> None:
+    """Only a human confirmation clears self-certification (#201, #2122).
+
+    This fails if the Origin.HUMAN skip in the confirmation scan is removed:
+    every non-human confirmation below would then clear goal and progress.
+    """
+    _seed_self_certified_confirm(store, {"components": ["goal", "progress"]}, source)
+
+    decision = RecoveryEngine(store).assess("r1")
+
+    assert _status_of(decision, Component.GOAL) is StateStatus.REQUIRES_REVIEW
+    assert _status_of(decision, Component.PROGRESS) is StateStatus.REQUIRES_REVIEW
+    assert decision.mode is RecoveryMode.REQUEST_HUMAN
+    assert decision.contract.next_allowed_action == "human_review:goal"
+
+
+def test_human_confirmation_without_scope_confirms_goal_and_progress_only(
+    store: SQLiteStorage,
+) -> None:
+    """No components and no scope field: the legacy default clears exactly
+    goal and progress (#2122)."""
+    _seed_self_certified_confirm(store, {}, Origin.HUMAN)
+
+    decision = RecoveryEngine(store).assess("r1")
+
+    assert _status_of(decision, Component.GOAL) is StateStatus.VALID
+    assert _status_of(decision, Component.PROGRESS) is StateStatus.VALID
+    assert all(e.status is StateStatus.VALID for e in decision.validation.report.statuses)
+    assert decision.mode is RecoveryMode.RESUME
+
+
+def test_human_confirmation_scoped_to_decision_clears_neither_goal_nor_progress(
+    store: SQLiteStorage,
+) -> None:
+    _seed_self_certified_confirm(store, {"components": ["decision"]}, Origin.HUMAN)
+
+    decision = RecoveryEngine(store).assess("r1")
+
+    assert _status_of(decision, Component.GOAL) is StateStatus.REQUIRES_REVIEW
+    assert _status_of(decision, Component.PROGRESS) is StateStatus.REQUIRES_REVIEW
+    assert decision.mode is RecoveryMode.REQUEST_HUMAN
+    assert decision.contract.next_allowed_action == "human_review:goal"
+
+
+@pytest.mark.parametrize(
+    ("payload", "goal", "progress"),
+    [
+        ({"scope": ["progress"]}, StateStatus.REQUIRES_REVIEW, StateStatus.VALID),
+        ({"components": "goal"}, StateStatus.VALID, StateStatus.REQUIRES_REVIEW),
+        ({"components": " Goal "}, StateStatus.VALID, StateStatus.REQUIRES_REVIEW),
+        ({"components": None, "scope": ["goal"]}, StateStatus.VALID, StateStatus.REQUIRES_REVIEW),
+        ({"components": ["GOAL", " Progress "]}, StateStatus.VALID, StateStatus.VALID),
+    ],
+)
+def test_human_confirmation_scope_spellings(
+    store: SQLiteStorage, payload: dict[str, object], goal: StateStatus, progress: StateStatus
+) -> None:
+    """The scope key, a bare string, and case/space normalisation all narrow
+    the confirmation to the named components (#2122)."""
+    _seed_self_certified_confirm(store, payload, Origin.HUMAN)
+
+    decision = RecoveryEngine(store).assess("r1")
+
+    assert _status_of(decision, Component.GOAL) is goal
+    assert _status_of(decision, Component.PROGRESS) is progress
+
+
+@pytest.mark.parametrize(
+    ("payload", "goal", "progress"),
+    [
+        ({"components": ["goal", 7]}, StateStatus.VALID, StateStatus.REQUIRES_REVIEW),
+        ({"components": [7, "progress"]}, StateStatus.REQUIRES_REVIEW, StateStatus.VALID),
+        ({"components": ["goal", None, "progress"]}, StateStatus.VALID, StateStatus.VALID),
+        ({"components": ["goal", ["progress"]]}, StateStatus.VALID, StateStatus.REQUIRES_REVIEW),
+    ],
+)
+def test_non_string_scope_entries_coerced_via_str_not_raised(
+    store: SQLiteStorage, payload: dict[str, object], goal: StateStatus, progress: StateStatus
+) -> None:
+    """A malformed scope list must not blow up assess: entries are coerced
+    with str() (a nested list becomes the literal token "['progress']" and so
+    clears nothing) and None entries are dropped (#2122)."""
+    _seed_self_certified_confirm(store, payload, Origin.HUMAN)
+
+    decision = RecoveryEngine(store).assess("r1")
+
+    assert _status_of(decision, Component.GOAL) is goal
+    assert _status_of(decision, Component.PROGRESS) is progress
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"components": 7},
+        {"components": 0},
+        {"components": {"goal": True}},
+        {"components": []},
+        {"components": ""},
+    ],
+)
+def test_unexpected_or_empty_scope_type_falls_back_to_goal_and_progress(
+    store: SQLiteStorage, payload: dict[str, object]
+) -> None:
+    """A components value that is neither a string nor a sequence (7, a dict),
+    and the falsy values (0, [], ""), fall back to ["goal", "progress"]
+    instead of raising (#2122)."""
+    _seed_self_certified_confirm(store, payload, Origin.HUMAN)
+
+    decision = RecoveryEngine(store).assess("r1")
+
+    assert _status_of(decision, Component.GOAL) is StateStatus.VALID
+    assert _status_of(decision, Component.PROGRESS) is StateStatus.VALID
+    assert decision.mode is RecoveryMode.RESUME
+
+
+def test_blank_string_scope_confirms_nothing(store: SQLiteStorage) -> None:
+    """A whitespace-only string is truthy, so it takes the string arm, strips
+    to no tokens, and confirms nothing -- unlike "" above, which falls back
+    to the default (#2122)."""
+    _seed_self_certified_confirm(store, {"components": " "}, Origin.HUMAN)
+
+    decision = RecoveryEngine(store).assess("r1")
+
+    assert _status_of(decision, Component.GOAL) is StateStatus.REQUIRES_REVIEW
+    assert _status_of(decision, Component.PROGRESS) is StateStatus.REQUIRES_REVIEW
+    assert decision.mode is RecoveryMode.REQUEST_HUMAN
+
+
+def test_empty_components_does_not_fall_through_to_scope_key(store: SQLiteStorage) -> None:
+    """components=[] is not None, so the scope key is never consulted; the
+    falsy arm then defaults to goal and progress (#2122)."""
+    _seed_self_certified_confirm(store, {"components": [], "scope": ["goal"]}, Origin.HUMAN)
+
+    decision = RecoveryEngine(store).assess("r1")
+
+    assert _status_of(decision, Component.GOAL) is StateStatus.VALID
+    assert _status_of(decision, Component.PROGRESS) is StateStatus.VALID
+    assert decision.mode is RecoveryMode.RESUME
+
+
+def test_engine_without_ledger_record_attempt_raises_requires_human_false(
+    store: SQLiteStorage,
+) -> None:
+    """The ledger-absent guards are asymmetric on purpose (#2122): recording
+    an attempt with nowhere to record it raises, while asking whether a
+    budget is exhausted answers False (no ledger, no known exhaustion)."""
+    engine = RecoveryEngine(store)
+
+    with pytest.raises(RuntimeError) as excinfo:
+        engine.record_attempt("run_1")
+    assert str(excinfo.value) == "RecoveryEngine was initialized without a RecoveryLedger"
+
+    assert engine.requires_human("run_1") is False
+    assert engine.requires_human("run_1", dependency="dataset") is False
+    assert engine.requires_human("run_1", action_type="send_invoice") is False
+
+
+def _point_budgets_at(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
+    monkeypatch.setattr("continuum.budgets.DEFAULT_BUDGETS_PATH", str(path))
+
+
+def test_assess_autoload_missing_registry_keeps_default_ceiling_of_three(
+    store: SQLiteStorage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No budgets file on disk: load_budgets returns {}, so the run-wide
+    ceiling is the fallback of three attempts (#2122)."""
+    registry = tmp_path / "absent.json"
+    _point_budgets_at(monkeypatch, registry)
+    assert load_budgets(registry) == {}
+
+    seed(store)
+    ledger = RecoveryLedger(MemoryLedgerBackend())
+    ledger.record_attempt("run_1")
+    ledger.record_attempt("run_1")
+    engine = RecoveryEngine(store, ledger=ledger)
+
+    decision = engine.assess("run_1", current_environment=env("v3"))
+    assert decision.mode is RecoveryMode.RESUME
+
+    ledger.record_attempt("run_1")
+    exhausted = engine.assess("run_1", current_environment=env("v3"))
+    assert exhausted.mode is RecoveryMode.REQUEST_HUMAN
+    assert any("recovery budget exhausted for run" in r for r in exhausted.rationale)
+
+
+def test_assess_autoload_honours_default_max_attempts_from_registry(
+    store: SQLiteStorage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A valid registry's default_max_attempts of 1 exhausts on the first
+    run-wide attempt, where the missing-file fallback of three would not
+    (#2122)."""
+    registry = tmp_path / "budgets.json"
+    registry.write_text(json.dumps({"default_max_attempts": 1}), encoding="utf-8")
+    _point_budgets_at(monkeypatch, registry)
+
+    seed(store)
+    ledger = RecoveryLedger(MemoryLedgerBackend())
+    ledger.record_attempt("run_1")
+    engine = RecoveryEngine(store, ledger=ledger)
+
+    decision = engine.assess("run_1", current_environment=env("v3"))
+    assert decision.mode is RecoveryMode.REQUEST_HUMAN
+    assert any("recovery budget exhausted for run" in r for r in decision.rationale)
+
+
+def test_engine_autoload_run_wide_ceiling_diverges_from_direct_ledger_query(
+    store: SQLiteStorage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Characterises a current divergence (#2122): assess autoloads the
+    registry and applies its default run-wide, so one attempt exhausts it.
+    The direct ledger run-wide query does not autoload (its ceiling stays
+    the fallback of three); only the dependency spelling autoloads there.
+    If the two sides are ever unified, this test should change with them."""
+    registry = tmp_path / "budgets.json"
+    registry.write_text(json.dumps({"default_max_attempts": 1}), encoding="utf-8")
+    _point_budgets_at(monkeypatch, registry)
+
+    seed(store)
+    ledger = RecoveryLedger(MemoryLedgerBackend())
+    ledger.record_attempt("run_1")
+
+    engine_decision = RecoveryEngine(store, ledger=ledger).assess(
+        "run_1", current_environment=env("v3")
+    )
+    assert engine_decision.mode is RecoveryMode.REQUEST_HUMAN
+    assert ledger.requires_human("run_1") is False
+    assert ledger.budget("run_1").max_attempts == 3
+    assert ledger.budget("run_1", dependency="dataset").max_attempts == 1
+
+
+def test_assess_autoload_unreadable_registry_swallowed_fallback_ceiling(
+    store: SQLiteStorage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A malformed registry raises in load_budgets; assess substitutes None
+    and the fallback ceiling of three still applies (#2122)."""
+    registry = tmp_path / "budgets.json"
+    registry.write_text("{not json", encoding="utf-8")
+    _point_budgets_at(monkeypatch, registry)
+    with pytest.raises(BudgetConfigError):
+        load_budgets(registry)
+
+    seed(store)
+    ledger = RecoveryLedger(MemoryLedgerBackend())
+    ledger.record_attempt("run_1")
+    engine = RecoveryEngine(store, ledger=ledger)
+
+    decision = engine.assess("run_1", current_environment=env("v3"))
+    assert decision.mode is RecoveryMode.RESUME
+
+    ledger.record_attempt("run_1")
+    ledger.record_attempt("run_1")
+    exhausted = engine.assess("run_1", current_environment=env("v3"))
+    assert exhausted.mode is RecoveryMode.REQUEST_HUMAN
+    assert any("recovery budget exhausted for run" in r for r in exhausted.rationale)
+
+
+def test_assess_autoload_matches_ledger_dependency_autoload_valid_registry(
+    store: SQLiteStorage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The engine-side autoload twin of #2058: a registry ceiling of 1 for
+    dataset escalates on both the ledger query and the assessment (#2122)."""
+    registry = tmp_path / "budgets.json"
+    registry.write_text(json.dumps({"dependency_budgets": {"dataset": 1}}), encoding="utf-8")
+    _point_budgets_at(monkeypatch, registry)
+
+    seed(store)
+    ledger = RecoveryLedger(MemoryLedgerBackend())
+    assert ledger.requires_human("run_1", dependency="dataset") is False
+    ledger.record_attempt("run_1", dependency="dataset")
+    assert ledger.requires_human("run_1", dependency="dataset") is True
+
+    decision = RecoveryEngine(store, ledger=ledger).assess("run_1", current_environment=env("v3"))
+    assert decision.mode is RecoveryMode.REQUEST_HUMAN
+    assert any("recovery budget exhausted for dependency: dataset" in r for r in decision.rationale)
+
+
+def test_assess_autoload_matches_ledger_dependency_autoload_missing_registry(
+    store: SQLiteStorage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing registry, dependency spelling: both sides keep the fallback
+    ceiling of three (#2122, twin of #2058)."""
+    _point_budgets_at(monkeypatch, tmp_path / "absent.json")
+
+    seed(store)
+    ledger = RecoveryLedger(MemoryLedgerBackend())
+    ledger.record_attempt("run_1", dependency="dataset")
+    ledger.record_attempt("run_1", dependency="dataset")
+    assert ledger.requires_human("run_1", dependency="dataset") is False
+    engine = RecoveryEngine(store, ledger=ledger)
+    assert engine.assess("run_1", current_environment=env("v3")).mode is RecoveryMode.RESUME
+
+    ledger.record_attempt("run_1", dependency="dataset")
+    assert ledger.requires_human("run_1", dependency="dataset") is True
+    exhausted = engine.assess("run_1", current_environment=env("v3"))
+    assert exhausted.mode is RecoveryMode.REQUEST_HUMAN
+    assert any(
+        "recovery budget exhausted for dependency: dataset" in r for r in exhausted.rationale
+    )
+
+
+def test_assess_autoload_matches_ledger_dependency_autoload_unreadable_registry(
+    store: SQLiteStorage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Malformed registry, dependency spelling: both sides swallow the error
+    and keep the fallback ceiling (#2122, twin of #2058)."""
+    registry = tmp_path / "budgets.json"
+    registry.write_text("{not json", encoding="utf-8")
+    _point_budgets_at(monkeypatch, registry)
+
+    seed(store)
+    ledger = RecoveryLedger(MemoryLedgerBackend())
+    ledger.record_attempt("run_1", dependency="dataset")
+    assert ledger.requires_human("run_1", dependency="dataset") is False
+
+    decision = RecoveryEngine(store, ledger=ledger).assess("run_1", current_environment=env("v3"))
+    assert decision.mode is RecoveryMode.RESUME
+
+
+def test_explicit_budgets_suppress_assess_autoload(
+    store: SQLiteStorage, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When budgets are supplied (per call or at construction) the registry
+    is not autoloaded, so its ceiling of 1 never applies (#2122)."""
+    registry = tmp_path / "budgets.json"
+    registry.write_text(json.dumps({"default_max_attempts": 1}), encoding="utf-8")
+    _point_budgets_at(monkeypatch, registry)
+
+    seed(store)
+    ledger = RecoveryLedger(MemoryLedgerBackend())
+    ledger.record_attempt("run_1")
+    generous = {"default_max_attempts": 3}
+
+    plain = RecoveryEngine(store, ledger=ledger).assess("run_1", current_environment=env("v3"))
+    assert plain.mode is RecoveryMode.REQUEST_HUMAN
+
+    per_call = RecoveryEngine(store, ledger=ledger).assess(
+        "run_1", current_environment=env("v3"), dependency_budgets=generous
+    )
+    assert per_call.mode is RecoveryMode.RESUME
+
+    at_construction = RecoveryEngine(store, ledger=ledger, dependency_budgets=generous).assess(
+        "run_1", current_environment=env("v3")
+    )
+    assert at_construction.mode is RecoveryMode.RESUME
