@@ -536,3 +536,50 @@ def test_render_empty_curation_produces_no_lines() -> None:
     """Nothing to say renders as nothing, not an empty header."""
     curated: dict[str, Any] = {"sections": [], "quarantine": [], "omitted": []}
     assert render_curated_briefing(curated) == []
+
+
+def test_briefing_fast_path_stays_silent_only_when_non_interactive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Interactive tty detection keeps the fast path from skipping (#2079).
+
+    With no resume pointer, a non-interactive SessionStart hook stays silent,
+    but an interactive invocation (stdin is a tty) proceeds to the database
+    and prints the briefing instead of returning nothing.
+    """
+    db = str(tmp_path / "brief.db")
+    with SQLiteStorage(db) as store:
+        store.create_run(Run(run_id="run_1", goal="Long task"))
+        store.append_event("run_1", EventType.RUN_STARTED, {"goal": "Long task"})
+
+    monkeypatch.chdir(tmp_path)
+
+    # Non-interactive: silent fast path.
+    class NonTty:
+        def isatty(self) -> bool:
+            return False
+
+    monkeypatch.setattr("sys.stdin", NonTty())
+    code, out, err = run("--db", db, "briefing")
+    assert code == ExitCode.OK, err
+    assert out == "", out
+
+    # Interactive tty: proceeds and prints the briefing.
+    class Tty:
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setattr("sys.stdin", Tty())
+    code, out, err = run("--db", db, "briefing")
+    assert code == ExitCode.OK, err
+    assert "CONTINUUM" in out, out
+
+
+def test_watch_renders_eventless_run_silence(tmp_path: Path) -> None:
+    """An event-less run reports no silence to evaluate instead of None (#2080)."""
+    db = str(tmp_path / "watch.db")
+    with SQLiteStorage(db) as store:
+        store.create_run(Run(run_id="run_1", goal="Long task"))
+    code, out, err = run("--db", db, "watch", "run_1")
+    assert code == ExitCode.OK, err
+    assert "Liveness ok for run_1: no events yet, no silence to evaluate." in out
