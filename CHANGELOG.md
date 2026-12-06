@@ -6,7 +6,7 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-Test counts: ~5100 collected on a minimal env.
+Test counts: ~5450 collected on a minimal env.
 
 ### Added
 - **Green-main CI fixes: adapter identity, glossary pointer, MCP tool counts.**
