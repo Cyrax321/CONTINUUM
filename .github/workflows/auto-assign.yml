@@ -19,7 +19,7 @@ on:
 
 concurrency:
   group: auto-assign-${{ github.event.pull_request.number || inputs.issue_number }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   assign:

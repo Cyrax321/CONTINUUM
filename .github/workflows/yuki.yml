@@ -6,6 +6,10 @@ on:
   pull_request_review_comment:
     types: [created]
 
+concurrency:
+  group: yuki-${{ github.event.issue.number }}
+  cancel-in-progress: true
+
 jobs:
   yuki:
     if: |

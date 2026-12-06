@@ -22,6 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       docs-only: ${{ steps.check.outputs.docs-only }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -37,16 +38,28 @@ jobs:
           else
             echo "docs-only=false" >> "$GITHUB_OUTPUT"
           fi
+      # Matrix size by event (queue pressure, Dec 2026 backlog): pull
+      # requests run the required ubuntu trio plus one windows leg (the
+      # Windows-only gates live there), pushes to main run the full
+      # 3x3 matrix. Required status contexts are the ubuntu trio plus
+      # lint, so PRs still report every required check; macos legs are
+      # not required contexts and only run on main.
+      - id: matrix
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo 'matrix={"include":[{"os":"ubuntu-latest","python-version":"3.11"},{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.13"},{"os":"windows-latest","python-version":"3.12"}]}' >> "$GITHUB_OUTPUT"
+          else
+            echo 'matrix={"include":[{"os":"ubuntu-latest","python-version":"3.11"},{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.13"},{"os":"macos-latest","python-version":"3.11"},{"os":"macos-latest","python-version":"3.12"},{"os":"macos-latest","python-version":"3.13"},{"os":"windows-latest","python-version":"3.11"},{"os":"windows-latest","python-version":"3.12"},{"os":"windows-latest","python-version":"3.13"}]}' >> "$GITHUB_OUTPUT"
+          fi
 
   test:
     name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
     needs: detect
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.11", "3.12", "3.13"]
+      matrix: ${{ fromJSON(needs.detect.outputs.matrix) }}
 
     steps:
       - uses: actions/checkout@v7.0.1
@@ -77,9 +90,16 @@ jobs:
           if (Test-Path .venv) { Remove-Item -Recurse -Force .venv }
           powershell -ExecutionPolicy Bypass -File .\try-it.ps1 cli --help
 
+      # Coverage only where it is uploaded (Linux 3.12 below, plus the
+      # Postgres job): measuring it on every matrix leg cost roughly a
+      # third of each job's runtime for reports nobody reads.
       - name: Run tests with coverage
-        if: needs.detect.outputs.docs-only != 'true'
+        if: needs.detect.outputs.docs-only != 'true' && matrix.python-version == '3.12' && runner.os == 'Linux'
         run: pytest --tb=short -q --cov=continuum --cov-report=xml --cov-report=term-missing
+
+      - name: Run tests
+        if: needs.detect.outputs.docs-only != 'true' && (matrix.python-version != '3.12' || runner.os != 'Linux')
+        run: pytest --tb=short -q
 
       - name: Upload coverage report
         uses: codecov/codecov-action@v7.1.1
@@ -93,6 +113,7 @@ jobs:
     needs: detect
     if: needs.detect.outputs.docs-only != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     services:
       postgres:
@@ -145,6 +166,7 @@ jobs:
     needs: detect
     if: needs.detect.outputs.docs-only != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v7.0.1

@@ -4,6 +4,10 @@ on:
   pull_request_target:
     types: [opened, reopened]
 
+concurrency:
+  group: auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   enable-auto-merge:
     runs-on: ubuntu-latest

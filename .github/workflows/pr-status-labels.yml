@@ -12,6 +12,10 @@ on:
 # The intended change is recorded as an artifact and applied by the
 # "PR Status Labels Apply" workflow, which runs in the base repository
 # context via workflow_run and holds real write access.
+concurrency:
+  group: pr-status-labels-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 permissions: {}
 
 jobs:
