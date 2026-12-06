@@ -750,7 +750,10 @@ def test_response_schema_conformance_exception_arm(monkeypatch: pytest.MonkeyPat
     report = run_wire_conformance("http://canned")
     target = next(r for r in report.results if r.name == "response_schema_conformance")
     assert target.passed is False
-    assert "argument of type 'int' is not iterable" in target.detail
+    # Python 3.14 reworded the TypeError ("is not a container or iterable").
+    assert "argument of type 'int' is not iterable" in target.detail or (
+        "argument of type 'int' is not a container or iterable" in target.detail
+    )
 
     # 2. Driven by a response schema lookup exception
     monkeypatch.setattr(conformance_module, "_http_call", _canned_wire_call())

@@ -9,6 +9,15 @@ All notable changes to this project are documented here. The format follows
 Test counts: ~5100 collected on a minimal env.
 
 ### Added
+- **Green-main CI fixes: adapter identity, glossary pointer, MCP tool counts.**
+  `test_get_adapter_resolves_all_builtin_classes` now imports the OpenAI adapter
+  inside the test (the no-SDK reload tests replace its class objects in
+  `sys.modules`). Glossary pointer for `check_admissibility` corrected to
+  `engine.py:459` in both `docs/GLOSSARY.md` and the test expectation table.
+  Stale "14 tools" claims corrected to the served 20 (5 read-only, 15 mutating)
+  in `docs/diagrams/architecture.md`, `docs/architecture.html`, and
+  `docs/index.html`. Two Python 3.14 expectation updates: `Optional[str]`
+  rendering and the TypeError wording.
 - **Coverage for the lease coordinator's naive timestamps, URL resolution, and
   SQLite close (#2137).**
   `tests/test_lease.py` pins `_to_epoch`'s naive-datetime-as-UTC fallback (so naive

@@ -12,7 +12,6 @@ from continuum.adapters import (
 )
 from continuum.adapters.langchain import LangChainAgentAdapter
 from continuum.adapters.langgraph import LangGraphAgentAdapter
-from continuum.adapters.openai import OpenAIAgentAdapter
 from continuum.checkpoint import CheckpointManager
 from continuum.environment import StaticProvider, capture
 from continuum.events import EventType
@@ -27,10 +26,16 @@ def test_builtin_adapters_are_registered() -> None:
 
 
 def test_get_adapter_resolves_all_builtin_classes() -> None:
+    # Imported here, not at module top: test_adapters_openai reloads
+    # continuum.adapters.openai to exercise the no-SDK fallback, which
+    # replaces the class objects in sys.modules. A top-level binding
+    # captured before collection would compare stale against fresh.
+    from continuum.adapters.openai import OpenAIAgentAdapter as FreshOpenAIAgentAdapter
+
     assert get_adapter("generic") is GenericAgentAdapter
     assert get_adapter("langchain") is LangChainAgentAdapter
     assert get_adapter("langgraph") is LangGraphAgentAdapter
-    assert get_adapter("openai") is OpenAIAgentAdapter
+    assert get_adapter("openai") is FreshOpenAIAgentAdapter
 
 
 def test_unknown_adapter_raises() -> None:

@@ -129,11 +129,14 @@ class TestFormatAnnotation:
 
     def test_a_generic_annotation_renders_its_parameters(self) -> None:
         """A subscripted generic must keep its argument in the rendered text."""
+        import sys
         from typing import Optional
 
         from continuum.adapters.openai import _format_annotation
 
-        assert _format_annotation(Optional[str]) == "Optional[str]"  # noqa: UP045
+        # Python 3.14 renders Optional[str] in PEP 604 form.
+        expected = "str | None" if sys.version_info >= (3, 14) else "Optional[str]"
+        assert _format_annotation(Optional[str]) == expected  # noqa: UP045
 
     def test_a_list_annotation_renders_the_inner_type(self) -> None:
         """``typing.List`` renders as written, not as the modern builtin."""
