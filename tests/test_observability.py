@@ -328,3 +328,66 @@ def test_render_dashboard_marks_partial_as_degraded_not_unknown() -> None:
     out = render_dashboard(decision)
     assert f"  {partial_symbol} goal: partial" in out
     assert f"  {unknown_symbol} goal: partial" not in out
+
+
+def test_render_dashboard_shows_no_components_validated_when_statuses_empty() -> None:
+    """An empty validation report renders the fallback line, not a blank section."""
+    state = SemanticState(run_id="run_empty", goal=Goal(description="nothing validated"))
+    contract = RecoveryContract(
+        run_id="run_empty",
+        checkpoint_version=3,
+        recovery_status=RecoverySafety.BLOCKED,
+        verified=[],
+        invalidated=[],
+        required_actions=[],
+        next_allowed_action=None,
+    )
+    validation = ValidationOutcome(
+        state=state,
+        report=StateValidationResult(
+            run_id="run_empty",
+            checkpoint_version=3,
+            statuses=[],
+            safe_to_resume=False,
+        ),
+        environment_diff=EnvironmentDiff(),
+    )
+    restored = RestoredRun(
+        run_id="run_empty", state=state, checkpoint=None, pending_events=0, replayed=True
+    )
+    decision = RecoveryDecision(
+        run_id="run_empty",
+        mode=RecoveryMode.WAIT,
+        contract=contract,
+        plan=RepairPlan(),
+        validation=validation,
+        restored=restored,
+        uncertain_actions=(),
+        rationale=(),
+    )
+
+    out = render_dashboard(decision)
+    assert "STATE COMPONENTS" in out
+    assert "  (no components validated)" in out
+    assert "UNCERTAIN SIDE EFFECTS" not in out
+    assert "REPAIRS REQUIRED" not in out
+    assert "RATIONALE" not in out
+
+
+def test_render_dashboard_lists_uncertain_side_effects() -> None:
+    """Each uncertain action renders in its own section, with type and status."""
+    actions = (
+        Action(run_id="run_x", action_type="github.create_issue", status=ActionStatus.UNKNOWN),
+        Action(run_id="run_x", action_type="send_email", status=ActionStatus.STARTED),
+    )
+    out = render_dashboard(_decision(can_resume=False, uncertain=actions))
+    assert "UNCERTAIN SIDE EFFECTS" in out
+    assert "  [??] github.create_issue (unknown)" in out
+    assert "  [??] send_email (started)" in out
+
+
+def test_render_dashboard_omits_uncertain_section_when_nothing_is_uncertain() -> None:
+    """No uncertain actions means no UNCERTAIN SIDE EFFECTS section at all."""
+    out = render_dashboard(_decision(can_resume=True))
+    assert "UNCERTAIN SIDE EFFECTS" not in out
+    assert "safe to resume:     yes" in out
