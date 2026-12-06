@@ -38,6 +38,13 @@ Test counts: ~5100 collected on a minimal env.
   `EvidencePayload` and `FindingPayload` models and writer validation on every
   storage backend. Covered by `tests/test_provenance_paging.py` and
   `tests/test_provenance_caused_by.py`.
+- **MCP escalation policy and deferred review documentation (#296).**
+  `docs/api/mcp.md` gains an Escalation policy and deferred review section: the
+  `.continuum/escalation.json` schema and fail-safe defaults, deterministic risk
+  scoring, `continuum_confirm` parking behaviour for below-threshold actions
+  (authenticated and allowlisted, confirmation secret waived only because parking
+  grants nothing), and the `continuum review` operator surface with its
+  hash-chained fatigue telemetry events. Docs only; behaviour shipped in #1409 to #1411.
 - **Coverage for the lease coordinator's naive timestamps, URL resolution, and
   SQLite close (#2137).**
   `tests/test_lease.py` pins `_to_epoch`'s naive-datetime-as-UTC fallback (so naive
