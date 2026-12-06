@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 from continuum.events import EventType
 from continuum.models import Origin, Run, StateStatus
@@ -14,6 +15,7 @@ from continuum.provenance.graph import (
     ProvenanceNode,
     build_provenance_graph,
     downstream_of,
+    to_dot,
 )
 from continuum.storage.sqlite import SQLiteStorage
 
@@ -417,3 +419,108 @@ def test_precompact_hook_defaults_are_none_when_payload_omits_them():
     assert entry["retained_events"] is None
     assert entry["compacted_events"] is None
     assert entry["summary"] is None
+
+
+def test_to_dot_renders_origins_and_edges():
+    """to_dot emits DOT header/footer, per-origin fillcolors, and directed edges."""
+    graph = ProvenanceGraph()
+    n_det = ProvenanceNode(
+        event_id="ev_1",
+        sequence=1,
+        type=EventType.EVIDENCE_ADDED,
+        origin=Origin.DETERMINISTIC,
+    )
+    n_llm = ProvenanceNode(
+        event_id="find_1",
+        sequence=2,
+        type=EventType.FINDING_ADDED,
+        origin=Origin.LLM,
+    )
+    n_hum = ProvenanceNode(
+        event_id="dec_1",
+        sequence=3,
+        type=EventType.DECISION_CREATED,
+        origin=Origin.HUMAN,
+    )
+    for node in (n_det, n_llm, n_hum):
+        graph.add_node(node)
+    graph.add_edge("ev_1", "find_1")
+    graph.add_edge("find_1", "dec_1")
+
+    dot = to_dot(graph)
+
+    assert dot.startswith("digraph provenance {")
+    assert dot.endswith("}")
+    assert '"ev_1" [label="EVIDENCE_ADDED\\nev_1\\ndeterministic", fillcolor="lightblue"];' in dot
+    assert '"find_1" [label="FINDING_ADDED\\nfind_1\\nllm", fillcolor="gold"];' in dot
+    assert '"dec_1" [label="DECISION_CREATED\\ndec_1\\nhuman", fillcolor="lightgreen"];' in dot
+    assert '"ev_1" -> "find_1";' in dot
+    assert '"find_1" -> "dec_1";' in dot
+
+    quoted_graph = ProvenanceGraph()
+    quoted_graph.add_node(
+        ProvenanceNode(
+            event_id='q"1',
+            sequence=1,
+            type=EventType.EVIDENCE_ADDED,
+            origin=Origin.DETERMINISTIC,
+        )
+    )
+    assert 'label="EVIDENCE_ADDED\\nq\\"1\\ndeterministic"' in to_dot(quoted_graph)
+
+
+def test_diamond_graph_and_dangling_caused_by_deduplicate():
+    """Diamond dependencies and dangling caused_by IDs produce no duplicates or errors."""
+
+    def _ev(eid: str, seq: int, etype: EventType, payload: dict[str, object]) -> SimpleNamespace:
+        return SimpleNamespace(
+            event_id=eid,
+            sequence=seq,
+            type=etype,
+            source=Origin.DETERMINISTIC,
+            payload=payload,
+            run_id="run_diamond",
+        )
+
+    events = [
+        _ev("ev_a", 1, EventType.EVIDENCE_ADDED, {"evidence_id": "ev_shared"}),
+        _ev(
+            "ev_b",
+            2,
+            EventType.FINDING_ADDED,
+            {"finding_id": "f_b", "caused_by": ["ev_a", "missing_parent"]},
+        ),
+        _ev("ev_c", 3, EventType.FINDING_ADDED, {"finding_id": "f_c", "caused_by": ["ev_a"]}),
+        _ev(
+            "ev_d",
+            4,
+            EventType.DECISION_CREATED,
+            {"decision_id": "dec_d", "caused_by": ["ev_b", "ev_c"]},
+        ),
+        # Second evidence event sharing the same payload evidence_id to test downstream_of dedup
+        _ev("ev_a2", 5, EventType.EVIDENCE_ADDED, {"evidence_id": "ev_shared"}),
+        _ev(
+            "ev_act",
+            6,
+            EventType.ACTION_RECORDED,
+            {"action_id": "act_shared", "caused_by": ["ev_a2", "ev_d"]},
+        ),
+    ]
+
+    graph = build_provenance_graph(events)
+
+    assert "missing_parent" not in graph.nodes
+    assert "missing_parent" not in graph.edges
+    assert all("missing_parent" not in children for children in graph.edges.values())
+    assert "missing_parent" not in graph.reverse_edges
+    assert all("missing_parent" not in parents for parents in graph.reverse_edges.values())
+    assert graph.reverse_edges["ev_d"] == ["ev_b", "ev_c"]
+    ds = graph.downstream("ev_a")
+    assert len(ds) == len(set(ds))
+    assert ds.count("ev_d") == 1
+
+    ds_by_payload = downstream_of(graph, "ev_shared")
+    ds_ids = [n.event_id for n in ds_by_payload]
+    assert len(ds_ids) == len(set(ds_ids))
+    assert "ev_d" in ds_ids
+    assert "ev_act" in ds_ids
