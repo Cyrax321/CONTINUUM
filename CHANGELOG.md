@@ -502,6 +502,13 @@ Test counts: ~5450 collected on a minimal env.
   are configured.
 ### Fixed
 
+- **`record-plan` no longer carries an unreachable plan-id branch (#2097).**
+  `cmd_record_plan` read a `plan_id` back out of a `--file` document only when
+  `--plan-id` was empty, but the function rejects an empty `--plan-id` a few
+  lines earlier, so the assignment could never run. Removing it leaves one
+  reader for the argument instead of two possible sources, and drops the last
+  uncovered line in the command. No behaviour change: a file that carries a
+  `plan_id` still records under the id given on the command line.
 - **The StateExtractor seam can carry the trust watermark its base folded
   with (#2039).** `#1933` seeded the watermark for the two shipped resume
   paths, but the exported extraction seam laundered the same way with no way

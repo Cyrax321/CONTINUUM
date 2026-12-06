@@ -425,8 +425,6 @@ def cmd_record_plan(args: argparse.Namespace, storage: Storage, out: Any, err: A
             data = json.loads(text)
             if isinstance(data, dict) and "units" in data:
                 raw_units = data["units"]
-                if not plan_id and isinstance(data.get("plan_id"), str):
-                    plan_id = data["plan_id"]
             elif isinstance(data, list):
                 raw_units = data
             else:
