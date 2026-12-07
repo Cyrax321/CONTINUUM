@@ -30,6 +30,34 @@ def store() -> SQLiteStorage:
     return SQLiteStorage(":memory:")
 
 
+def _module_state(module: Any) -> dict[str, Any]:
+    """Snapshot a module namespace so a reload can be undone.
+
+    ``importlib.reload`` re-executes a module into the same object but binds
+    fresh class objects. Anything that took the class earlier keeps the old
+    one: ``continuum.adapters`` caches the lazy export, and a test module that
+    did ``from continuum.adapters import OpenAIAgentAdapter`` holds its own
+    binding. The registry resolves the class when it is called, so after a
+    reload it returns the new class while those holders still have the old one
+    and an identity assertion sees two different objects with the same name.
+    Restoring the namespace puts the original bindings back, so a reload test
+    cannot leak a new class identity into the rest of the run.
+    """
+    return {name: value for name, value in vars(module).items() if not name.startswith("__")}
+
+
+def _restore_module_state(module: Any, saved: dict[str, Any]) -> None:
+    """Restore a namespace taken by :func:`_module_state`.
+
+    Names the reload introduced are dropped; the saved ones are rebound, so the
+    module object at ``sys.modules`` keeps its original class identities.
+    """
+    namespace = vars(module)
+    for name in [key for key in namespace if not key.startswith("__")]:
+        del namespace[name]
+    namespace.update(saved)
+
+
 # --------------------------------------------------------------------------- #
 # Tests that work WITHOUT openai-agents installed
 # --------------------------------------------------------------------------- #
@@ -58,7 +86,9 @@ class TestOpenAIImport:
         import sys
 
         import continuum.adapters.openai as oa
+        from continuum.adapters.registry import get_adapter
 
+        original_class = oa.OpenAIAgentAdapter
         real_import = builtins.__import__
 
         def fake_import(name: str, *args: Any, **kwargs: Any) -> Any:
@@ -69,6 +99,7 @@ class TestOpenAIImport:
         saved_modules = {
             k: v for k, v in sys.modules.items() if k == "agents" or k.startswith("agents.")
         }
+        saved_state = _module_state(oa)
         try:
             for k in list(saved_modules):
                 monkeypatch.delitem(sys.modules, k, raising=False)
@@ -81,7 +112,10 @@ class TestOpenAIImport:
         finally:
             monkeypatch.undo()
             sys.modules.update(saved_modules)
-            importlib.reload(oa)
+            _restore_module_state(oa, saved_state)
+
+        assert oa.OpenAIAgentAdapter is original_class
+        assert get_adapter("openai") is original_class
 
 
 class TestEnsureOpenAIAgents:
@@ -1078,7 +1112,9 @@ class TestContinuumRunHooksLifecycle:
         import sys
 
         import continuum.adapters.openai as openai_mod
+        from continuum.adapters.registry import get_adapter
 
+        original_class = openai_mod.OpenAIAgentAdapter
         orig_import = builtins.__import__
 
         def _block_agents(name: str, *args: Any, **kwargs: Any) -> Any:
@@ -1089,6 +1125,7 @@ class TestContinuumRunHooksLifecycle:
         saved_agents = {
             k: v for k, v in sys.modules.items() if k == "agents" or k.startswith("agents.")
         }
+        saved_state = _module_state(openai_mod)
         for k in saved_agents:
             monkeypatch.delitem(sys.modules, k, raising=False)
         monkeypatch.setattr(builtins, "__import__", _block_agents)
@@ -1101,4 +1138,7 @@ class TestContinuumRunHooksLifecycle:
         finally:
             monkeypatch.undo()
             sys.modules.update(saved_agents)
-            importlib.reload(openai_mod)
+            _restore_module_state(openai_mod, saved_state)
+
+        assert openai_mod.OpenAIAgentAdapter is original_class
+        assert get_adapter("openai") is original_class

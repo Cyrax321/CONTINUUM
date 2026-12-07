@@ -539,6 +539,14 @@ conflicts on every multi-PR batch.
   diagnosis instead, so a misdirected or stale install cannot hide behind a
   skip. `tests/test_mcp_recovery_tools.py` is also reformatted, which
   `ruff format --check` had been failing on `main`.
+- **Reload tests no longer leave a second `OpenAIAgentAdapter` behind.**
+  `tests/test_adapters_openai.py` reloaded `continuum.adapters.openai`, which
+  rebinds the module's classes, so the lazy export cached by
+  `continuum.adapters` and the class imported by
+  `tests/test_adapters_registry.py` kept the original objects while
+  `get_adapter` returned the reloaded one, and `is` failed. The tests now
+  snapshot and restore the module namespace instead of reloading twice, so
+  the shipped identities survive the test.
 - **The StateExtractor seam can carry the trust watermark its base folded
   with (#2039).** `#1933` seeded the watermark for the two shipped resume
   paths, but the exported extraction seam laundered the same way with no way

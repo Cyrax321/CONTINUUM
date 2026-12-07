@@ -161,7 +161,7 @@ environment resumes cleanly, and its exit code is 0.
 |:--|:--|:--|
 | Schema version | 7 | `SCHEMA_VERSION` in `src/continuum/storage/migrations.py` |
 | Event types | 57 | `EventType` in `src/continuum/events.py` |
-| MCP tools | the served tool set, counted in `docs/api/mcp.md` | `@server.tool(...)` decorators in `src/continuum/mcp/server.py` |
+| MCP tools | 20 total, 5 read-only (`validate`, `resume`, `list_actions`, `assess_recovery`, `recovery_advisory`) and 15 mutating | `@server.tool(...)` decorators in `src/continuum/mcp/server.py` |
 | CLI commands | 58 | `add(...)` registrations in `src/continuum/cli/main.py` |
 | Recovery modes | 7, max severity wins, `RESUME` safest through `ABORT` most severe | `RecoveryMode` in `src/continuum/recovery/engine.py` |
 | Checkpoint policies | 6 (`Manual`, `Interval`, `Event`, `Semantic`, `ContextPressure`, `Hybrid`) | `src/continuum/checkpoint/policy.py` |
