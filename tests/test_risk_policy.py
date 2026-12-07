@@ -398,3 +398,19 @@ def test_engine_falls_back_to_defaults_on_an_invalid_policy(
     # fallback is visible as a counter rather than silent.
     assert decision.mode.value == "abort"
     assert get_metrics().snapshot()["counters"].get(RISK_POLICY_LOAD_FALLBACK) == 1
+
+
+def test_risk_policy_to_dict_returns_plain_copy_with_threshold() -> None:
+    from continuum.recovery.risk_policy import RiskPolicy
+
+    policy = RiskPolicy({"loop": "wait"}, token_runaway_threshold=0.5)
+    as_dict = policy.to_dict()
+
+    assert type(as_dict) is dict
+    assert as_dict["loop"] == "wait"
+    assert as_dict["token_runaway_threshold"] == 0.5
+
+    as_dict["loop"] = "abort"
+    as_dict["token_runaway_threshold"] = 0.1
+    assert policy["loop"] == "wait"
+    assert policy.token_runaway_threshold == 0.5
