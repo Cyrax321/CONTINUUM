@@ -94,8 +94,8 @@ A first PR is expected to:
 Comment `I would like to work on this` on the issue you pick, so two people do
 not fix the same thing, and open a draft PR early. A claim with no update for
 7 days is released with a maintainer comment, so the issue can be picked up
-by someone else; reclaiming later is fine. Please hold just one active
-claim at a time, then claim the next task once yours lands.
+by someone else; reclaiming later is fine. Please hold up to five active
+claims at a time, then claim more tasks as yours land.
 
 First feedback on a first-time PR lands within 48 hours. If you are past
 that with no response, comment on your PR to nudge, or ask in
