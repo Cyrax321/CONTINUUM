@@ -14,6 +14,13 @@ file at release time. Editing the shared `Unreleased` insert point here
 conflicts on every multi-PR batch.
 
 ### Added
+
+- **Unit coverage for authority reconciliation (#1994).**
+  `tests/test_reconcilers.py` now drives the `probe_authority_verdict` timeout,
+  launch failure, non-zero exit, and unreadable output arms, and `settle_authority`
+  across missing probes, unsettled verdicts, dry runs, and the
+  `AUTHORITY_RECONCILED` event a definitive verdict appends. Tests only, no runtime
+  change.
 - **Green-main CI fixes: adapter identity, glossary pointer, MCP tool counts.**
   `test_get_adapter_resolves_all_builtin_classes` now imports the OpenAI adapter
   inside the test (the no-SDK reload tests replace its class objects in
