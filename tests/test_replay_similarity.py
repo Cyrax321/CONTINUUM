@@ -480,3 +480,33 @@ def test_fuzzy_does_not_match_when_values_differ_but_tokenize_to_nothing() -> No
         )
         == 0.0
     )
+
+
+def test_fuzzy_returns_zero_when_both_token_sets_are_empty() -> None:
+    # Boundary: identical tokenless arguments pass the per-key difference check
+    # but still produce empty token sets and must score 0.0 (issue #2282).
+    cfg = SimilarityConfig(kind=SimilarityKind.FUZZY)
+    assert similarity({"1": "2"}, {"1": "2"}, cfg) == 0.0
+    assert similarity({}, {}, cfg) == 0.0
+
+
+def test_embedding_requires_embedder_and_scores_when_provided() -> None:
+    missing = SimilarityConfig(kind=SimilarityKind.EMBEDDING, embedder=None)
+    with pytest.raises(ValueError, match="EMBEDDING kind requires an embedder function"):
+        similarity({"a": "alpha"}, {"a": "alpha"}, missing)
+
+    with_embedder = SimilarityConfig(
+        kind=SimilarityKind.EMBEDDING,
+        embedder=lambda text: [1.0, 0.0] if "alpha" in text else [0.0, 1.0],
+    )
+    # The strings differ, so this perfect score depends on the embedder mapping
+    # both inputs to the same vector rather than exact-text equality.
+    assert similarity({"a": "alpha invoice"}, {"a": "alpha invoice updated"}, with_embedder) == 1.0
+    assert similarity({"a": "alpha"}, {"a": "beta"}, with_embedder) == 0.0
+
+
+def test_similarity_unknown_kind_falls_back_to_zero() -> None:
+    from types import SimpleNamespace
+
+    unknown_cfg = SimpleNamespace(kind="unsupported")
+    assert similarity({"a": "alpha"}, {"a": "alpha"}, unknown_cfg) == 0.0  # type: ignore[arg-type]
