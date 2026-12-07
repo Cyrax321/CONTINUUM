@@ -5,6 +5,8 @@ on:
     branches: [main, develop]
   pull_request:
     branches: [main, develop]
+  schedule:
+    - cron: "37 3 * * *"
 
 # NOTE: docs-only PRs must still report every required check. Workflow-level
 # paths-ignore was tried and reverted: a fully filtered workflow posts no
@@ -47,16 +49,17 @@ jobs:
           else
             echo "postgres=true" >> "$GITHUB_OUTPUT"
           fi
-      # Matrix size by event (queue pressure, Dec 2026 backlog): pull
-      # requests run the required ubuntu trio plus one windows leg (the
-      # Windows-only gates live there), pushes to main run the full
-      # 3x3 matrix. Required status contexts are the ubuntu trio plus
-      # lint, so PRs still report every required check; macos legs are
-      # not required contexts and only run on main.
+      # Matrix size by event: pull requests run one required leg (ubuntu,
+      # Python 3.12, the coverage leg) so contributor feedback takes
+      # minutes and PRs request two runners total from the org concurrency
+      # pool, lint included. Pushes to main and the nightly schedule run
+      # the full 3x3 matrix, so version and OS breakage lands within a
+      # day instead of blocking every PR. Required status contexts are
+      # lint plus the ubuntu 3.12 leg (see branch protection).
       - id: matrix
         run: |
           if [ "${{ github.event_name }}" = "pull_request" ]; then
-            echo 'matrix={"include":[{"os":"ubuntu-latest","python-version":"3.11"},{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.13"},{"os":"windows-latest","python-version":"3.12"}]}' >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[{"os":"ubuntu-latest","python-version":"3.12"}]}' >> "$GITHUB_OUTPUT"
           else
             echo 'matrix={"include":[{"os":"ubuntu-latest","python-version":"3.11"},{"os":"ubuntu-latest","python-version":"3.12"},{"os":"ubuntu-latest","python-version":"3.13"},{"os":"macos-latest","python-version":"3.11"},{"os":"macos-latest","python-version":"3.12"},{"os":"macos-latest","python-version":"3.13"},{"os":"windows-latest","python-version":"3.11"},{"os":"windows-latest","python-version":"3.12"},{"os":"windows-latest","python-version":"3.13"}]}' >> "$GITHUB_OUTPUT"
           fi
@@ -67,7 +70,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
-      fail-fast: false
+      fail-fast: true
       matrix: ${{ fromJSON(needs.detect.outputs.matrix) }}
 
     steps:
@@ -108,7 +111,7 @@ jobs:
 
       - name: Run tests
         if: needs.detect.outputs.docs-only != 'true' && (matrix.python-version != '3.12' || runner.os != 'Linux')
-        run: pytest --tb=short -q
+        run: pytest -n auto --tb=short -q
 
       - name: Upload coverage report
         uses: codecov/codecov-action@v7.1.1
@@ -116,6 +119,33 @@ jobs:
         with:
           files: coverage.xml
           fail_ci_if_error: false
+
+  # PRs no longer run a full Windows suite leg. The Windows-only surface
+  # that actually differs is the PowerShell launcher bootstrap (#281), so
+  # PRs get that smoke plus its contract tests; the full suite on Windows
+  # still runs on pushes and the nightly schedule via the test matrix.
+  windows-smoke:
+    name: Windows launcher smoke
+    needs: detect
+    if: github.event_name == 'pull_request' && needs.detect.outputs.docs-only != 'true'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dev dependencies
+        run: pip install -e ".[dev,otel]"
+      - name: Try-it launcher bootstraps from a fresh clone (Windows)
+        shell: pwsh
+        run: |
+          if (Test-Path .venv) { Remove-Item -Recurse -Force .venv }
+          powershell -ExecutionPolicy Bypass -File .\try-it.ps1 cli --help
+      - name: Launcher contract tests
+        run: pytest tests/test_tryit_launchers.py -q -p no:cacheprovider
 
   test-postgres:
     name: Test (Postgres backend)
