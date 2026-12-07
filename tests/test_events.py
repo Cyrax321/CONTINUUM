@@ -252,3 +252,25 @@ def test_every_event_type_is_appendable() -> None:
         assert event.type is event_type
     assert log.verify("run_all").ok
     assert log.last_sequence("run_all") == len(EventType)
+
+
+def test_append_validates_caused_by_constraints() -> None:
+    log = EventLog()
+    root = log.append("run_cb", EventType.RUN_STARTED, {"goal": "g"})
+
+    with pytest.raises(ValueError, match="caused_by must be a list"):
+        log.append("run_cb", EventType.DECISION_CREATED, {"caused_by": root.event_id})
+
+    with pytest.raises(ValueError, match="caused_by must contain at most 32 ids"):
+        log.append(
+            "run_cb",
+            EventType.DECISION_CREATED,
+            {"caused_by": [root.event_id] * 33},
+        )
+
+    for bad_entry in ("", "x" * 129, 123):
+        with pytest.raises(ValueError, match="caused_by entries must be 1-128 chars"):
+            log.append("run_cb", EventType.DECISION_CREATED, {"caused_by": [bad_entry]})
+
+    child = log.append("run_cb", EventType.DECISION_CREATED, {"caused_by": [root.event_id]})
+    assert child.payload["caused_by"] == [root.event_id]
