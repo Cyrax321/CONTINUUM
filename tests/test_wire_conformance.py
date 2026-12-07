@@ -15,6 +15,7 @@ Verifies:
 from __future__ import annotations
 
 import io
+import os
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -42,7 +43,18 @@ from continuum.serve.conformance import (
 from continuum.serve.server import SidecarHTTP
 from continuum.storage import SQLiteStorage
 
-_PORT_COUNTER = {"port": 9600}
+
+def _worker_port_base() -> int:
+    # xdist workers each start this module counter at 9600 in-process, so
+    # parallel workers would hand out the same ports and collide with
+    # "Address already in use". Offset each worker by 1000 (gw0, gw1, ...).
+    worker = os.environ.get("PYTEST_XDIST_WORKER", "")
+    if worker.startswith("gw") and worker[2:].isdigit():
+        return 9600 + int(worker[2:]) * 1000
+    return 9600
+
+
+_PORT_COUNTER = {"port": _worker_port_base()}
 
 
 def _next_port() -> int:
