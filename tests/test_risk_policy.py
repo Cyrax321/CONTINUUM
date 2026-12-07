@@ -10,6 +10,7 @@ import pytest
 from continuum.events import EventType
 from continuum.models import Origin, Run
 from continuum.recovery.risk import (
+    RiskPolicyError,
     evaluate_risk,
     ingest_risk,
     ingest_risk_json_line,
@@ -122,6 +123,48 @@ def test_policy_file_validation(tmp_path: Path) -> None:
     p.write_text(json.dumps({"loop": "wait"}), encoding="utf-8")
     policy2 = load_risk_policy(p)
     assert policy2["loop"] == "wait"
+
+
+def test_load_risk_policy_fail_closed_on_unreadable_content(tmp_path: Path) -> None:
+    # A file that exists but cannot be decoded as UTF-8 is not a JSON syntax
+    # problem, so the broad read arm answers with the same fail-closed
+    # message shape the invalid-JSON arm uses.
+    unreadable = tmp_path / "not-utf8.json"
+    unreadable.write_bytes(b"\xff\xfe{}")
+    with pytest.raises(RiskPolicyError, match="invalid risk policy") as exc_info:
+        load_risk_policy(unreadable)
+    assert "'utf-8' codec" in str(exc_info.value)
+
+
+def test_load_risk_policy_fail_closed_on_a_directory(tmp_path: Path) -> None:
+    # A directory exists but read_text cannot read it: the same broad read
+    # arm, on a shape an operator can really leave behind by pointing the
+    # policy at the config folder instead of the file inside it.
+    with pytest.raises(RiskPolicyError, match="invalid risk policy"):
+        load_risk_policy(tmp_path)
+
+
+def test_load_risk_policy_fail_closed_on_blank_keys(tmp_path: Path) -> None:
+    # A JSON object whose key is empty or only whitespace names no trigger,
+    # so the loader refuses the file rather than guessing which trigger the
+    # author meant. Both spellings must fail closed.
+    blank = tmp_path / "blank-key.json"
+    blank.write_text(json.dumps({"": "replan"}), encoding="utf-8")
+    with pytest.raises(RiskPolicyError, match="keys must be non-empty strings"):
+        load_risk_policy(blank)
+    blank.write_text(json.dumps({"   ": "replan"}), encoding="utf-8")
+    with pytest.raises(RiskPolicyError, match="keys must be non-empty strings"):
+        load_risk_policy(blank)
+
+
+def test_load_risk_policy_normalizes_whitespace_around_a_real_key(tmp_path: Path) -> None:
+    # Boundary of the blank-key refusal: a real trigger with surrounding
+    # whitespace is trimmed and lowercased like every other key, so the
+    # refusal stops exactly at the keys that name nothing.
+    padded = tmp_path / "padded-key.json"
+    padded.write_text(json.dumps({"  loop ": "wait"}), encoding="utf-8")
+    policy = load_risk_policy(padded)
+    assert policy["loop"] == "wait"
 
 
 def test_evaluate_risk_mapping(tmp_path: Path) -> None:
